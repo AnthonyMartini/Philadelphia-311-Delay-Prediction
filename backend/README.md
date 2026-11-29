@@ -89,6 +89,8 @@ Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/tickets/PHL-5761985/prediction'
 | GET | `/api/v1/tickets/{request_id}/prediction` | Score one saved historical ticket; optional `?include_explanation=false`. Unknown IDs return 404. |
 | GET | `/api/v1/tickets/{request_id}` | Inspect a held-out or training-reference record by its PHL request ID. |
 | GET | `/api/v1/tickets/{request_id}/similar?k=3` | Up to 10 comparable training-reference tickets closed strictly before the target's intake date. |
+| POST | `/api/v1/policy/answer` | Retrieval-only policy guidance: `{"question": "...", "request_id", "service_name", "agency_responsible", "k"}` returns cited excerpts from official City pages. |
+| GET | `/api/v1/policy/sources` | The official pages in the policy index, with retrieval dates. |
 
 All input validation errors return HTTP 422 with a `detail` list identifying the offending field.
 A batch is validated completely before scoring; a category error includes its ticket index.
@@ -175,6 +177,41 @@ const displayPercent = Math.round(result.delay_probability * 100);
 // Render result.risk_band and result.explanation.contributions directly.
 ```
 
+## Policy guidance (retrieval-only RAG)
+
+`backend/rag/` implements the "Should Have" policy question feature described in
+`ml/prompts/policy_qa_prompt.md`, without a generative model:
+
+* `corpus.json` holds short, paraphrased summaries ("chunks") of 20 public phila.gov pages, each tagged
+  with the service categories and departments it covers and linked to its original URL and retrieval date.
+* `retriever.py` ranks chunks with Okapi BM25 (pure Python, no new dependencies). A ticket's service
+  category and department re-rank chunks that already match the question; they never create matches.
+  A chunk must share at least two distinct terms with a multi-word question.
+* The response's `answer` is the best excerpt verbatim from the index, ending in `[1]`; supporting excerpts
+  are numbered `[2]`, `[3]`. Code checks that every citation number exists and every sentence is cited.
+* `status` is one of:
+  * `answered`: cited excerpts were found.
+  * `not_found`: returns "I can't find this in the indexed official sources." and the closest source titles.
+  * `unsupported`: the question asks for guarantees, crew assignments, or internal rules that public
+    pages don't cover; the closest excerpts are returned for context.
+  * `out_of_scope`: the question asks to deprioritize requests or treats ZIP codes or neighborhoods as
+    causes of delay; this is refused.
+* Every question is logged (`phl311.policy` logger) with its status and retrieved chunk IDs.
+
+Policy guidance never reads or changes delay scores. If the corpus fails to load, `/policy` routes return
+503 and prediction routes keep working. Set `PHL311_POLICY_CORPUS` to use a different corpus file.
+
+To add a source: append it to `sources`, add one or more chunks (2–4 sentences, in your own words,
+80–700 characters), tag `services`/`departments` with exact model category names, and run
+`pytest backend/tests/test_policy_retriever.py`. Bump `version` when the corpus changes.
+
+Example:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/policy/answer' -ContentType 'application/json' `
+  -Body '{"question": "How long does L&I take to respond to a maintenance complaint?", "service_name": "Maintenance Complaint"}'
+```
+
 ## Configuration and hosting
 
 Set environment variables before starting Uvicorn:
@@ -184,6 +221,7 @@ Set environment variables before starting Uvicorn:
 | `PHL311_ARTIFACT_DIR` | `backend/ml/artifacts`, resolved relative to the model code | Directory containing the model bundle. An explicitly configured relative path resolves from the working directory. |
 | `PHL311_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API. |
 | `PHL311_MODEL_THREADS` | `1` | XGBoost threads per worker, from 1 to 64. |
+| `PHL311_POLICY_CORPUS` | `backend/rag/corpus.json` | Policy guidance index file. |
 
 For example, in PowerShell:
 

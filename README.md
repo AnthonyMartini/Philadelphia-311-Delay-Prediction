@@ -6,8 +6,9 @@ The React interface loads historical tickets, delay probabilities, SHAP explanat
 closed records from the Python prediction API. The saved sample contains 57 requests marked open
 and 343 closed requests. One unsupported department produces a visible "No score" result; the other
 399 tickets are scored by the trained model. These are historical observations, not a live City queue.
-Policy guidance is prewritten, and human-review decisions are simulated and remain in the browser
-session. Refresh clears those decisions.
+Policy guidance is retrieval-only RAG: the API searches an index of summaries of official City of
+Philadelphia pages and returns cited excerpts (no generated text). Human-review decisions are simulated
+and remain in the browser session. Refresh clears those decisions.
 
 ## Run locally
 

@@ -1,4 +1,5 @@
 """Run from the repository root: python -m uvicorn backend.main:app."""
+import logging
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -17,12 +18,20 @@ except ImportError:
 
 try:
     from .schemas import (BatchPredictionRequest, BatchPredictionResponse, DemoTicket, DemoTicketPage,
+                          PolicyAnswer, PolicyCitation, PolicyQuestion, PolicySource, PolicySourceList,
                           Prediction, PredictionRequest, SimilarTicketResponse, TicketInput)
     from .service import InputError, PredictionService
+    from .rag.retriever import PolicyIndex
 except ImportError:
     from schemas import (BatchPredictionRequest, BatchPredictionResponse, DemoTicket, DemoTicketPage,
+                         PolicyAnswer, PolicyCitation, PolicyQuestion, PolicySource, PolicySourceList,
                          Prediction, PredictionRequest, SimilarTicketResponse, TicketInput)
     from service import InputError, PredictionService
+    from rag.retriever import PolicyIndex
+
+log = logging.getLogger("phl311.api")
+POLICY_DISCLAIMER = ("Excerpts are short summaries of public City of Philadelphia pages, not a live status "
+                     "or a guarantee. Open the original page before relying on it. The delay model runs separately.")
 
 
 @dataclass(frozen=True)
@@ -31,6 +40,7 @@ class Settings:
     cors_origins: tuple[str, ...] = ("http://localhost:5173", "http://127.0.0.1:5173")
     model_threads: int = 1
     connection_string: str | None = None
+    policy_corpus: Path = Path(__file__).resolve().parent / "rag" / "corpus.json"
 
     def __post_init__(self):
         if not 1 <= self.model_threads <= 64:
@@ -44,6 +54,7 @@ class Settings:
                 "PHL311_CORS_ORIGINS", ",".join(cls.cors_origins)).split(",") if origin.strip()),
             model_threads=int(os.environ.get("PHL311_MODEL_THREADS", "1")),
             connection_string=os.environ.get("CONN_STRING"),
+            policy_corpus=Path(os.environ.get("PHL311_POLICY_CORPUS", str(cls.policy_corpus))).resolve(),
         )
 
 
@@ -54,6 +65,18 @@ def get_service(request: Request) -> PredictionService:
     return service
 
 
+def get_policy(request: Request) -> PolicyIndex:
+    policy = request.app.state.policy
+    if policy is None:
+        raise HTTPException(status_code=503, detail="Policy guidance index is not available")
+    return policy
+
+
+def _source(source) -> PolicySource:
+    return PolicySource(id=source.id, title=source.title, publisher=source.publisher,
+                        url=source.url, retrieved=source.retrieved)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
 
@@ -62,10 +85,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Invalid or missing artifacts fail startup rather than exposing an unusable predictor.
         app.state.service = PredictionService(
             settings.art_dir, settings.model_threads, settings.connection_string)
+        # Policy guidance is optional: a broken corpus disables only /policy routes, never scoring.
+        try:
+            app.state.policy = PolicyIndex(settings.policy_corpus)
+        except (OSError, ValueError, KeyError) as error:
+            log.error("Policy index failed to load: %s", error)
+            app.state.policy = None
         try:
             yield
         finally:
             app.state.service = None
+            app.state.policy = None
 
     app = FastAPI(
         title="Philadelphia 311 Delay Prediction API", version="1.0.0", lifespan=lifespan,
@@ -73,6 +103,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "Historical workload values must be supplied; no City data feed is connected.",
     )
     app.state.service = None
+    app.state.policy = None
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
                        allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
@@ -126,6 +157,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not service.database and not service.reference_path.is_file():
             raise HTTPException(status_code=503, detail="Historical reference tickets are not installed")
         return service.similar(ticket, k)
+
+    @app.post("/api/v1/policy/answer", response_model=PolicyAnswer, tags=["Policy guidance"])
+    def policy_answer(payload: PolicyQuestion, policy: PolicyIndex = Depends(get_policy)):
+        """Retrieval-only answer: returns cited excerpts from indexed official pages, never a generated claim."""
+        result = policy.answer(payload.question, payload.service_name, payload.agency_responsible, payload.k)
+        return PolicyAnswer(
+            request_id=payload.request_id, status=result.status, message=result.message, answer=result.answer,
+            citations=[PolicyCitation(number=n, chunk_id=hit.chunk.id, excerpt=hit.chunk.text,
+                                      score=round(hit.score, 3), source=_source(hit.chunk.source))
+                       for n, hit in enumerate(result.citations, start=1)],
+            closest_sources=[_source(source) for source in result.closest],
+            corpus_version=policy.version, disclaimer=POLICY_DISCLAIMER,
+        )
+
+    @app.get("/api/v1/policy/sources", response_model=PolicySourceList, tags=["Policy guidance"])
+    def policy_sources(policy: PolicyIndex = Depends(get_policy)):
+        return PolicySourceList(corpus_version=policy.version,
+                                sources=[_source(source) for source in policy.sources])
 
     return app
 

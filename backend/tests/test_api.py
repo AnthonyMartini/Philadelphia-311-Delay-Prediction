@@ -37,6 +37,7 @@ def test_openapi(client):
         "/api/v1/predictions", "/api/v1/predictions/batch",
         "/api/v1/tickets", "/api/v1/tickets/{request_id}/prediction",
         "/api/v1/tickets/{request_id}", "/api/v1/tickets/{request_id}/similar",
+        "/api/v1/policy/answer", "/api/v1/policy/sources",
     }
     assert client.get("/docs").status_code == 200
 
@@ -233,3 +234,43 @@ def test_similar_tickets_require_optional_reference_file(tmp_path):
         shutil.copyfile(C.ART_DIR / name, tmp_path / name)
     with TestClient(create_app(Settings(art_dir=tmp_path))) as client:
         assert client.get("/api/v1/tickets/PHL-5430145/similar").status_code == 503
+
+
+def test_policy_answer_returns_cited_official_excerpts(client):
+    response = client.post("/api/v1/policy/answer", json={
+        "question": "How long does L&I take to respond to a maintenance complaint?",
+        "request_id": "PHL-5643728", "service_name": "Maintenance Complaint",
+        "agency_responsible": "License & Inspections"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "answered"
+    assert body["method"] == "retrieval_only"
+    assert body["request_id"] == "PHL-5643728"
+    assert body["citations"] and body["answer"].endswith("[1]")
+    assert [c["number"] for c in body["citations"]] == list(range(1, len(body["citations"]) + 1))
+    assert all(c["source"]["url"].startswith("https://www.phila.gov/") for c in body["citations"])
+    assert "li-response" in body["citations"][0]["chunk_id"]
+
+
+@pytest.mark.parametrize("question, status", [
+    ("Should we deprioritize requests from this ZIP code?", "out_of_scope"),
+    ("Which crew is assigned to this ticket?", "unsupported"),
+    ("What is the capital of France?", "not_found"),
+])
+def test_policy_guardrails(client, question, status):
+    body = client.post("/api/v1/policy/answer", json={"question": question}).json()
+    assert body["status"] == status
+    assert body["answer"] == ""
+
+
+def test_policy_validation_and_sources(client):
+    assert client.post("/api/v1/policy/answer", json={"question": "?"}).status_code == 422
+    assert client.post("/api/v1/policy/answer", json={"question": "status", "extra": 1}).status_code == 422
+    sources = client.get("/api/v1/policy/sources").json()
+    assert sources["corpus_version"] and len(sources["sources"]) >= 10
+
+
+def test_policy_index_failure_does_not_block_scoring(tmp_path, ticket):
+    with TestClient(create_app(Settings(policy_corpus=tmp_path / "missing.json"))) as broken:
+        assert broken.post("/api/v1/predictions", json=ticket).status_code == 200
+        assert broken.post("/api/v1/policy/answer", json={"question": "track status"}).status_code == 503

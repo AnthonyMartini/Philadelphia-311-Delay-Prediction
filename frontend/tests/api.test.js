@@ -99,3 +99,19 @@ test('timeouts are reported separately from navigation cancellation', async () =
   controller.abort();
   await assert.rejects(pending, (error) => error.name === 'AbortError');
 });
+
+test('askPolicy sends the question with ticket context and validates the answer shape', async () => {
+  let sent;
+  const answer = { status: 'answered', answer: 'Text. [1]', closest_sources: [],
+    citations: [{ number: 1, source: { url: 'https://www.phila.gov/x/' } }] };
+  const api = createApiClient({ fetchImpl: async (url, options) => { sent = { url, body: JSON.parse(options.body) }; return response(answer); } });
+  const result = await api.askPolicy({ question: '  How long?  ', ticket: { id: 'PHL-9', category: 'Abandoned Vehicle', dept: 'Police Department' } });
+  assert.equal(sent.url, '/api/v1/policy/answer');
+  assert.deepEqual(sent.body, { question: 'How long?', request_id: 'PHL-9', service_name: 'Abandoned Vehicle', agency_responsible: 'Police Department' });
+  assert.equal(result.status, 'answered');
+});
+
+test('askPolicy rejects malformed policy responses', async () => {
+  const api = createApiClient({ fetchImpl: async () => response({ status: 'made_up', citations: [], closest_sources: [] }) });
+  await assert.rejects(api.askPolicy({ question: 'status?' }), (error) => error instanceof ApiError && /incomplete/.test(error.message));
+});
