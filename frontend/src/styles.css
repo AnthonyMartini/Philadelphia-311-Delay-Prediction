@@ -995,3 +995,38 @@ tr.clickrow:hover {
     font-size: 58px;
   }
 }
+
+/* Policy guidance (retrieval-only RAG) */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 14px;
+}
+.chip {
+  border: 1px solid var(--line);
+  background: #f7f9fd;
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.chip:hover {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.citeref {
+  font-weight: 700;
+  font-size: 11px;
+  text-decoration: none;
+  margin-left: 2px;
+}
+.excerpt {
+  font-size: 12px;
+  color: var(--muted, #5b6476);
+  border-left: 3px solid var(--line);
+  padding-left: 10px;
+  margin: 8px 0;
+}

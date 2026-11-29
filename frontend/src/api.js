@@ -107,5 +107,23 @@ export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, ti
     return { predictions, errors };
   }
 
-  return { getTickets, getRecord, getPrediction, getSimilar, scoreTickets };
+  const policyStatuses = ['answered', 'not_found', 'unsupported', 'out_of_scope'];
+  async function askPolicy({ question, ticket = null }, { signal } = {}) {
+    const result = await request('/policy/answer', {
+      method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        question: question.trim(),
+        request_id: ticket?.id ?? null,
+        service_name: ticket?.category ?? null,
+        agency_responsible: ticket?.dept ?? null,
+      }),
+    });
+    if (!policyStatuses.includes(result.status) || !Array.isArray(result.citations) || !Array.isArray(result.closest_sources)
+        || result.citations.some((citation, index) => citation.number !== index + 1 || !citation.source?.url)) {
+      throw new ApiError('The policy service returned an incomplete answer. Please retry.');
+    }
+    return result;
+  }
+
+  return { getTickets, getRecord, getPrediction, getSimilar, scoreTickets, askPolicy };
 }

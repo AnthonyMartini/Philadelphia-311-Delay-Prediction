@@ -1,4 +1,9 @@
-# Policy question prompt (planned "Should Have" feature — not yet wired into the app)
+# Policy question prompt ("Should Have" feature)
+
+**Status (Nov 2026):** implemented as retrieval-only RAG in `backend/rag/` and wired into the
+Policy guidance tab. No LLM is called: the answer is the retrieved excerpt itself, so rules 1–4
+below hold by construction. This prompt is kept for a future generative step; the code-side
+validation at the bottom is already implemented (`citations_valid`, `phl311.policy` logging).
 
 Used only when a dispatcher asks a policy question (e.g., "What is the service standard for
 illegal dumping?"). Never used to produce or change the delay score.

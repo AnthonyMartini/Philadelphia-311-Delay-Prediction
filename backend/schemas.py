@@ -91,3 +91,46 @@ class SimilarTicketResponse(BaseModel):
     request_id: str
     as_of: date
     tickets: list[SimilarTicket]
+
+
+class PolicyQuestion(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    question: Annotated[str, Field(min_length=3, max_length=500)]
+    request_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None
+    service_name: Annotated[str, Field(max_length=200)] | None = None
+    agency_responsible: Annotated[str, Field(max_length=200)] | None = None
+    k: Annotated[int, Field(ge=1, le=5)] = 3
+
+
+class PolicySource(BaseModel):
+    id: str
+    title: str
+    publisher: str
+    url: str
+    retrieved: date
+
+
+class PolicyCitation(BaseModel):
+    number: int
+    chunk_id: str
+    excerpt: str
+    score: float
+    source: PolicySource
+
+
+class PolicyAnswer(BaseModel):
+    request_id: str | None
+    status: Literal["answered", "not_found", "unsupported", "out_of_scope"]
+    message: str
+    answer: str
+    citations: list[PolicyCitation]
+    closest_sources: list[PolicySource]
+    method: Literal["retrieval_only"] = "retrieval_only"
+    corpus_version: str
+    disclaimer: str
+
+
+class PolicySourceList(BaseModel):
+    corpus_version: str
+    sources: list[PolicySource]

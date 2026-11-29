@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createApiClient } from './api.js';
 import { filterTickets, formatDate, percent, riskClass, ticketFromRecord } from './tickets.js';
+import { citationParts, policyStatusLabels, suggestedQuestions } from './policy.js';
 import { useResource, useTickets } from './useTickets.js';
 import './styles.css';
 
@@ -9,7 +10,6 @@ const api = createApiClient({ baseUrl: import.meta.env.VITE_API_BASE_URL ?? '' }
 const pages = ['queue', 'closed', 'ticket', 'closed-record', 'similar', 'policy', 'decision', 'saved', 'missing', 'log'];
 const ticketPages = ['ticket', 'closed-record', 'similar', 'policy', 'decision', 'missing'];
 const navItems = [['queue', 'Review Queue', '▦'], ['closed', 'Closed Tickets', '▤'], ['log', 'Action Log', '☷']];
-const policyURL = 'https://www.phila.gov/services/trash-recycling-city-upkeep/report-a-problem-with-trash-recycling-or-city-upkeep/track-a-service-request-with-311/';
 const signed = (value) => `${value < 0 ? '−' : '+'}${Math.abs(value).toFixed(2)}`;
 
 function readRoute() {
@@ -201,23 +201,77 @@ function Unscorable({ ticket, go }) {
   </section>;
 }
 
-function PolicyPage({ go }) {
-  const [question, setQuestion] = useState('How can a resident check the status of an existing 311 request?');
-  const [answer, setAnswer] = useState('supported');
+function CitedText({ answer, citations }) {
+  return <p className="score-progress">{citationParts(answer).map((part, index) => part.text ? <span key={index}>{part.text}</span>
+    : <a key={index} className="citeref" href={citations[part.cite - 1]?.source.url} target="_blank" rel="noopener noreferrer"
+      title={citations[part.cite - 1]?.source.title}>[{part.cite}]</a>)}</p>;
+}
+
+function SourceCard({ source, numbers = [] }) {
+  return <div className="sourcecard"><h3>{numbers.map((n) => `[${n}]`).join(' ')}{numbers.length ? ' ' : ''}{source.title}</h3>
+    <p className="muted">{source.publisher} · retrieved {formatDate(source.retrieved)}</p>
+    <a href={source.url} target="_blank" rel="noopener noreferrer">Open original guidance ↗</a></div>;
+}
+
+function PolicyPage({ ticket, go }) {
+  const suggestions = suggestedQuestions(ticket.category);
+  const [question, setQuestion] = useState(suggestions[0]);
+  const [state, setState] = useState({ loading: false, error: null, result: null, asked: '' });
+  const controller = useRef(null);
+
+  function ask(text = question) {
+    const trimmed = text.trim();
+    if (trimmed.length < 3) return;
+    controller.current?.abort();
+    const current = controller.current = new AbortController();
+    setQuestion(trimmed);
+    setState({ loading: true, error: null, result: null, asked: trimmed });
+    api.askPolicy({ question: trimmed, ticket }, { signal: current.signal })
+      .then((result) => { if (!current.signal.aborted) setState({ loading: false, error: null, result, asked: trimmed }); })
+      .catch((error) => { if (!current.signal.aborted) setState({ loading: false, error, result: null, asked: trimmed }); });
+  }
+  useEffect(() => { ask(suggestions[0]); return () => controller.current?.abort(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const { result } = state;
+  const cited = result?.citations ?? [];
+  let answer = null;
+  if (state.loading) answer = <div role="status"><span className="sourcetag">SEARCHING OFFICIAL SOURCES…</span><div className="loading" /></div>;
+  else if (state.error) answer = <div role="alert"><span className="pill high">Guidance unavailable</span>
+    <p className="muted">{state.error.message}</p><Button onClick={() => ask(state.asked)}>Retry</Button></div>;
+  else if (result?.status === 'answered') answer = <><span className="sourcetag">{policyStatusLabels.answered.toUpperCase()}</span>
+    <CitedText answer={result.answer} citations={cited} />
+    {cited.length > 1 && <><p className="muted small">Related excerpts</p>{cited.slice(1).map((citation) =>
+      <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref" href={citation.source.url}
+        target="_blank" rel="noopener noreferrer">[{citation.number}]</a></p>)}</>}
+    <p className="muted small">This does not guarantee a completion date or identify a crew.</p></>;
+  else if (result) answer = <><span className={`pill ${result.status === 'not_found' ? 'medium' : 'high'}`}>{policyStatusLabels[result.status]}</span>
+    <h3 className="score-progress">{result.status === 'not_found' ? 'No verified instruction available.' : 'No verified answer for this question.'}</h3>
+    <p>{result.message}</p>
+    {cited.map((citation) => <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref"
+      href={citation.source.url} target="_blank" rel="noopener noreferrer">[{citation.number}]</a></p>)}
+    {result.closest_sources.length > 0 && <p className="muted small">Closest sources: {result.closest_sources.map((source) => source.title).join(' · ')}</p>}
+    <Button onClick={() => go('decision')}>Continue to human review</Button></>;
+
+  // One card per official page, listing every citation number that points to it.
+  const sourceCards = new Map();
+  for (const citation of cited) {
+    const card = sourceCards.get(citation.source.id) ?? { source: citation.source, numbers: [] };
+    card.numbers.push(citation.number);
+    sourceCards.set(citation.source.id, card);
+  }
+  if (!cited.length) for (const source of result?.closest_sources ?? []) sourceCards.set(source.id, { source, numbers: [] });
   return <div className="grid policygrid"><section className="card"><h2>Policy guidance</h2>
-    <p className="muted small">Prewritten guidance based on a public City source.</p>
-    <label htmlFor="question">Operational question</label><textarea id="question" value={question} onChange={(e) => setQuestion(e.target.value)} />
-    <Button primary disabled={!question.trim()} onClick={() => setAnswer(/(status|track|check)/i.test(question) && !/(guarantee|crew|tomorrow)/i.test(question) ? 'supported' : 'unsupported')}>Show guidance</Button>
-    <div className="answer score-progress">{answer === 'supported' ? <><span className="sourcetag">PREWRITTEN GUIDANCE</span>
-      <p className="score-progress">Use the service request number to look up the request. If a case is private, the resident may need the account used when submitting it. A resident can also contact 311 for a status update.</p>
-      <p className="muted small">This does not guarantee a completion date or identify a crew.</p>
-      <a href={policyURL} target="_blank" rel="noopener noreferrer">[1] Track a service request with 311 ↗</a>
-    </> : <><span className="pill high">Unsupported by available sources</span><h3 className="score-progress">No verified instruction available.</h3>
-      <p>I cannot verify crew assignments, internal escalation rules, or guaranteed completion times from this source.</p>
-      <Button onClick={() => go('decision')}>Continue to human review</Button></>}</div>
-  </section><aside className="card"><h2>Official public guidance</h2><p className="muted small">Policy answers here are prewritten. The prediction model runs separately.</p>
-    <div className="sourcecard"><h3>Track a service request with 311</h3><p className="muted">City of Philadelphia</p>
-      <a href={policyURL} target="_blank" rel="noopener noreferrer">Open original guidance ↗</a></div></aside></div>;
+    <p className="muted small">Searches summaries of official City of Philadelphia pages and returns cited excerpts. No text is generated.</p>
+    <label htmlFor="question">Operational question</label>
+    <textarea id="question" value={question} maxLength={500} onChange={(e) => setQuestion(e.target.value)}
+      onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ask(); }} />
+    <div className="chips">{suggestions.map((text) => <button key={text} type="button" className="chip" onClick={() => ask(text)}>{text}</button>)}</div>
+    <Button primary disabled={question.trim().length < 3 || state.loading} onClick={() => ask()}>Search official guidance</Button>
+    <div className="answer score-progress" aria-live="polite">{answer}</div>
+  </section><aside className="card"><h2>Official public guidance</h2>
+    <p className="muted small">{result?.disclaimer ?? 'Sources appear here after a search. The prediction model runs separately.'}</p>
+    {[...sourceCards.values()].map(({ source, numbers }) => <SourceCard key={source.id} source={source} numbers={numbers} />)}
+    {result && <p className="muted small">Index version {result.corpus_version} · retrieval only</p>}</aside></div>;
 }
 
 const actions = ['Request expedited review', 'Confirm standard processing', 'Request more information'];
@@ -325,7 +379,7 @@ function App() {
     const body = page === 'missing' ? <Unscorable ticket={selected} go={go} />
       : page === 'closed-record' ? <ClosedRecord ticket={selected} go={go} />
         : page === 'similar' ? <SimilarPage resource={similar} go={go} />
-          : page === 'policy' ? <PolicyPage key={selected.id} go={go} />
+          : page === 'policy' ? <PolicyPage key={selected.id} ticket={selected} go={go} />
             : page === 'decision' ? <DecisionPage key={selected.id} ticket={selected} go={go} onSave={(entry) => { setLogs((previous) => [...previous, entry]); go('saved'); }} />
               : <TicketPage key={selected.id} ticket={selected} detail={detail} go={go} />;
     content = <><div className="crumb"><button className="textbtn" onClick={() => go(selected.status === 'Closed' ? 'closed' : 'queue')}>
