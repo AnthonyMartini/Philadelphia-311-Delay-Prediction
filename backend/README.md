@@ -201,6 +201,9 @@ const displayPercent = Math.round(result.delay_probability * 100);
   disabled, unavailable, truncated, or fails citation validation. A `generation_status` of `truncated`
   means Gemini stopped before completing its answer; the UI labels the verified retrieval-only fallback.
   Retrieval-only fallback keeps policy answers available during model outages.
+* When retrieval finds no matching policy, the optional model receives the question, the closest weak
+  matches, and the indexed resource catalog. It may provide a clearly labeled `fit_assessment` that
+  explains the mismatch, but it cannot answer the question or present the assessment as policy guidance.
 * `status` is one of:
   * `answered`: cited excerpts were found.
   * `not_found`: returns "I can't find this in the indexed official sources." and the closest source titles.

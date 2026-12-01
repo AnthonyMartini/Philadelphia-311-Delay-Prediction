@@ -178,9 +178,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def prepare_policy_answer(payload: PolicyQuestion, request: Request, policy: PolicyIndex):
         result = policy.answer(payload.question, payload.service_name, payload.agency_responsible, payload.k)
         generation_status = "skipped"
+        assessment_status = "skipped"
         generator = request.app.state.policy_generator
         if result.status == "answered":
             generation_status = "streaming" if generator is not None and generator.enabled else "disabled"
+        elif result.status == "not_found":
+            assessment_status = "pending" if generator is not None and generator.enabled else "disabled"
         response = PolicyAnswer(
             request_id=payload.request_id, status=result.status, message=result.message, answer=result.answer,
             citations=[PolicyCitation(number=n, chunk_id=hit.chunk.id, excerpt=hit.chunk.text,
@@ -189,9 +192,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             closest_sources=[_source(source) for source in result.closest],
             method="retrieval_only",
             generation_status=generation_status,
+            assessment_status=assessment_status,
             corpus_version=policy.version, disclaimer=POLICY_DISCLAIMER,
         )
         return result, response, generator
+
+    def apply_fit_assessment(payload: PolicyQuestion, result, response: PolicyAnswer, generator,
+                             policy: PolicyIndex):
+        assessment = generator.assess_fit(payload.question, result.assessment_hits, policy.sources)
+        if assessment.answer:
+            response.fit_assessment = assessment.answer
+            response.assessment_status = "generated"
+            log.info("policy_fit_assessment_used closest=%s", [hit.chunk.id for hit in result.assessment_hits])
+        else:
+            response.assessment_status = "truncated" if assessment.truncated else "failed"
+        return response
 
     @app.post("/api/v1/policy/answer", response_model=PolicyAnswer, tags=["Policy guidance"])
     def policy_answer(payload: PolicyQuestion, request: Request, policy: PolicyIndex = Depends(get_policy)):
@@ -212,6 +227,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 response.generation_status = "truncated" if generated.truncated else "failed"
                 log.info("policy_generation_fallback reason=%s",
                          generated.finish_reason or "unavailable_or_invalid")
+        elif response.assessment_status == "pending":
+            apply_fit_assessment(payload, result, response, generator, policy)
         return response
 
     def policy_answer_stream_response(payload: PolicyQuestion, request: Request, policy: PolicyIndex):
@@ -222,7 +239,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if streaming:
                 prepared.answer = ""
             yield _sse("meta", prepared.model_dump(mode="json"))
-            if streaming:
+            if prepared.assessment_status == "pending":
+                apply_fit_assessment(payload, result, prepared, generator, policy)
+                if prepared.fit_assessment:
+                    yield _sse("assessment", {"text": prepared.fit_assessment,
+                                                "status": prepared.assessment_status})
+            elif streaming:
                 pieces = []
                 finish_reason = None
                 try:

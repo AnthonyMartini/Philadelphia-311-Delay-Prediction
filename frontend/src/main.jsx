@@ -201,10 +201,21 @@ function Unscorable({ ticket, go }) {
   </section>;
 }
 
-function CitedText({ answer, citations }) {
-  return <p className="score-progress">{citationParts(answer).map((part, index) => part.text ? <span key={index}>{part.text}</span>
+function CitedText({ answer, citations, streaming = false }) {
+  return <p className={`score-progress${streaming ? ' stream-copy' : ''}`}>{citationParts(answer).map((part, index) => part.text ? <span key={index}>{part.text}</span>
     : <a key={index} className="citeref" href={citations[part.cite - 1]?.source.url} target="_blank" rel="noopener noreferrer"
-      title={citations[part.cite - 1]?.source.title}>[{part.cite}]</a>)}</p>;
+      title={citations[part.cite - 1]?.source.title}>[{part.cite}]</a>)}{streaming && <span className="stream-caret" aria-hidden="true" />}</p>;
+}
+
+function StreamingDraft({ answer, citations, replacing = false }) {
+  return <div className={`streaming-draft${replacing ? ' is-replacing' : ''}`}>
+    <div className="draft-status" role="status">
+      <span className="draft-orb" aria-hidden="true" />
+      <span>{replacing ? 'Switching to verified source guidance' : 'Drafting from retrieved sources'}</span>
+      {!replacing && <span className="draft-dots" aria-hidden="true"><i /><i /><i /></span>}
+    </div>
+    <CitedText answer={answer} citations={citations} streaming />
+  </div>;
 }
 
 function SourceCard({ source, numbers = [] }) {
@@ -216,7 +227,7 @@ function SourceCard({ source, numbers = [] }) {
 function PolicyPage({ ticket, go }) {
   const suggestions = suggestedQuestions(ticket.category);
   const [question, setQuestion] = useState('');
-  const [state, setState] = useState({ loading: false, error: null, result: null, asked: '', streamText: '' });
+  const [state, setState] = useState({ loading: false, error: null, result: null, asked: '', streamText: '', replacing: false });
   const controller = useRef(null);
 
   function ask(text = question) {
@@ -225,39 +236,43 @@ function PolicyPage({ ticket, go }) {
     controller.current?.abort();
     const current = controller.current = new AbortController();
     setQuestion(trimmed);
-    setState({ loading: true, error: null, result: null, asked: trimmed, streamText: '' });
+    setState({ loading: true, error: null, result: null, asked: trimmed, streamText: '', replacing: false });
     api.askPolicy({ question: trimmed, ticket }, {
       signal: current.signal,
       onEvent: ({ event, data }) => {
         if (current.signal.aborted) return;
         if (event === 'meta') setState((prev) => ({ ...prev, result: data, streamText: data.answer || '' }));
         else if (event === 'token') setState((prev) => ({ ...prev, streamText: prev.streamText + data.text }));
-        else if (event === 'replace') setState((prev) => ({ ...prev, streamText: data.text }));
+        else if (event === 'replace') setState((prev) => ({ ...prev, streamText: data.text, replacing: true }));
+        else if (event === 'assessment') setState((prev) => ({ ...prev, result: { ...prev.result, fit_assessment: data.text, assessment_status: data.status } }));
         else if (event === 'done') setState((prev) => ({ ...prev, loading: false, result: data, streamText: data.answer }));
       },
     }).then((result) => { if (!current.signal.aborted) setState((prev) => ({ ...prev, loading: false, error: null, result, streamText: result.answer })); })
-      .catch((error) => { if (!current.signal.aborted) setState({ loading: false, error, result: null, asked: trimmed, streamText: '' }); });
+      .catch((error) => { if (!current.signal.aborted) setState({ loading: false, error, result: null, asked: trimmed, streamText: '', replacing: false }); });
   }
   useEffect(() => () => controller.current?.abort(), []);
 
   const { result } = state;
   const cited = result?.citations ?? [];
   let answer = null;
-  if (state.loading && state.streamText) answer = <><CitedText answer={state.streamText} citations={cited} />
-    {result?.generation_status === 'streaming' && <p className="muted small">Drafting from retrieved sources…</p>}</>;
+  if (state.loading && state.streamText) answer = <StreamingDraft answer={state.streamText} citations={cited} replacing={state.replacing} />;
+  else if (state.loading && result?.assessment_status === 'pending') answer = <div className="fit-assessment fit-assessment-pending" role="status">
+    <span className="fit-assessment-label">Checking resource fit</span><p>Comparing your question with the indexed City guidance…</p></div>;
   else if (state.loading) answer = null;
   else if (state.error) answer = <div role="alert"><span className="pill high">Guidance unavailable</span>
     <p className="muted">{state.error.message}</p><Button onClick={() => ask(state.asked)}>Retry</Button></div>;
-  else if (result?.status === 'answered') answer = <>
+  else if (result?.status === 'answered') answer = <div className="policy-answer-final">
     {result.generation_status === 'truncated' && <Notice type="warning">Gemini stopped before it could finish a cited answer. Showing the verified retrieved guidance instead.</Notice>}
     <CitedText answer={result.answer} citations={cited} />
     {cited.length > 1 && <><p className="muted small">Related excerpts</p>{cited.slice(1).map((citation) =>
       <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref" href={citation.source.url}
         target="_blank" rel="noopener noreferrer">[{citation.number}]</a></p>)}</>}
-    <p className="muted small">This does not guarantee a completion date or identify a crew.</p></>;
+    <p className="muted small">This does not guarantee a completion date or identify a crew.</p></div>;
   else if (result) answer = <>
     <h3 className="score-progress">{result.status === 'not_found' ? 'No verified instruction available.' : 'No verified answer for this question.'}</h3>
     <p>{result.message}</p>
+    {result.fit_assessment && <div className="fit-assessment"><span className="fit-assessment-label">AI fit assessment</span>
+      <p>{result.fit_assessment}</p><p className="muted small">This explains the index mismatch; it is not official policy guidance.</p></div>}
     {cited.map((citation) => <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref"
       href={citation.source.url} target="_blank" rel="noopener noreferrer">[{citation.number}]</a></p>)}
     {result.closest_sources.length > 0 && <p className="muted small">Closest sources: {result.closest_sources.map((source) => source.title).join(' · ')}</p>}

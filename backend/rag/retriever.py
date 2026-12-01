@@ -107,6 +107,7 @@ class PolicyResult:
     answer: str = ""
     citations: list[Hit] = field(default_factory=list)
     closest: list[Source] = field(default_factory=list)
+    assessment_hits: list[Hit] = field(default_factory=list)
 
 
 class PolicyIndex:
@@ -170,7 +171,8 @@ class PolicyIndex:
             if _UNSUPPORTED.search(question):
                 result = PolicyResult("unsupported", UNSUPPORTED, citations=relevant)
             elif not relevant:
-                result = PolicyResult("not_found", NOT_FOUND, closest=_unique_sources(hits)[:3])
+                result = PolicyResult("not_found", NOT_FOUND, closest=_unique_sources(hits)[:3],
+                                      assessment_hits=hits[:3])
             else:
                 answer = " ".join(_cite_each_sentence(hit.chunk.text, n)
                                    for n, hit in enumerate(relevant[:1], start=1))

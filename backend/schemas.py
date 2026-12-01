@@ -131,6 +131,8 @@ class PolicyAnswer(BaseModel):
     closest_sources: list[PolicySource]
     method: Literal["generated", "retrieval_only"] = "retrieval_only"
     generation_status: Literal["generated", "disabled", "failed", "skipped", "streaming", "truncated"] = "disabled"
+    fit_assessment: str = ""
+    assessment_status: Literal["generated", "disabled", "failed", "skipped", "pending", "truncated"] = "skipped"
     corpus_version: str
     disclaimer: str
 

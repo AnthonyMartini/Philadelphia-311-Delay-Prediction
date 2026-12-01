@@ -996,7 +996,7 @@ tr.clickrow:hover {
   }
 }
 
-/* Policy guidance (retrieval-only RAG) */
+/* Policy guidance */
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -1022,6 +1022,128 @@ tr.clickrow:hover {
   font-size: 11px;
   text-decoration: none;
   margin-left: 2px;
+}
+.streaming-draft {
+  position: relative;
+  overflow: hidden;
+  margin: -4px;
+  padding: 14px 16px 15px;
+  border: 1px solid #cbd7ff;
+  border-radius: 11px;
+  background: linear-gradient(118deg, #f8faff 0%, #eef2ff 48%, #f8faff 100%);
+  background-size: 220% 100%;
+  box-shadow: 0 8px 22px #365cf514;
+  animation: draft-enter 260ms ease-out both, draft-wash 4.5s ease-in-out infinite;
+}
+.streaming-draft.is-replacing {
+  border-color: #f0c991;
+  background: linear-gradient(118deg, #fffaf2 0%, #fff2df 48%, #fffaf2 100%);
+  animation: draft-enter 260ms ease-out both;
+}
+.draft-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #425caa;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.is-replacing .draft-status { color: #9a621f; }
+.draft-orb {
+  position: relative;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--blue);
+  box-shadow: 0 0 0 0 #365cf566;
+  animation: draft-pulse 1.7s ease-out infinite;
+}
+.is-replacing .draft-orb {
+  background: #c47a20;
+  animation: none;
+}
+.draft-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 1px;
+}
+.draft-dots i {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: draft-dot 1.1s ease-in-out infinite;
+}
+.draft-dots i:nth-child(2) { animation-delay: 140ms; }
+.draft-dots i:nth-child(3) { animation-delay: 280ms; }
+.stream-copy {
+  position: relative;
+  margin: 10px 0 0;
+  min-height: 1.7em;
+}
+.stream-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.15em;
+  margin: 0 1px -2px 3px;
+  border-radius: 2px;
+  background: var(--blue);
+  vertical-align: baseline;
+  animation: stream-blink 850ms steps(1, end) infinite;
+}
+.policy-answer-final { animation: answer-settle 300ms ease-out both; }
+.fit-assessment {
+  margin: 16px 0;
+  padding: 13px 14px 1px;
+  border: 1px solid #cbd7ff;
+  border-radius: 10px;
+  background: #f8faff;
+}
+.fit-assessment-label {
+  display: block;
+  margin-bottom: 7px;
+  color: #425caa;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.fit-assessment-pending { animation: draft-wash 2.8s ease-in-out infinite; }
+@keyframes draft-enter {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes draft-wash {
+  0%, 100% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+}
+@keyframes draft-pulse {
+  70% { box-shadow: 0 0 0 7px #365cf500; }
+  100% { box-shadow: 0 0 0 0 #365cf500; }
+}
+@keyframes draft-dot {
+  0%, 70%, 100% { opacity: .24; transform: translateY(0); }
+  35% { opacity: 1; transform: translateY(-2px); }
+}
+@keyframes stream-blink {
+  0%, 48% { opacity: 1; }
+  49%, 100% { opacity: 0; }
+}
+@keyframes answer-settle {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .streaming-draft,
+  .draft-orb,
+  .draft-dots i,
+  .stream-caret,
+  .policy-answer-final,
+  .fit-assessment-pending { animation: none; }
 }
 .excerpt {
   font-size: 12px;

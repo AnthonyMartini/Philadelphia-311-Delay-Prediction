@@ -303,6 +303,39 @@ def test_policy_generation_cutoff_is_exposed_with_retrieval_fallback():
         assert '"generation_status": "truncated"' in streamed.text
 
 
+def test_policy_no_match_includes_a_bounded_resource_fit_assessment():
+    class FitAssessmentGenerator:
+        enabled = True
+
+        def __init__(self):
+            self.question = None
+            self.hits = None
+            self.sources = None
+
+        def assess_fit(self, question, hits, sources):
+            self.question, self.hits, self.sources = question, hits, sources
+            return GenerationResult(answer="The indexed resources cover Philadelphia 311 services, not foreign capitals.")
+
+    with TestClient(create_app(Settings())) as assessment_client:
+        generator = FitAssessmentGenerator()
+        assessment_client.app.state.policy_generator = generator
+        payload = {"question": "What is the capital of France?"}
+
+        ordinary = assessment_client.post("/api/v1/policy/answer", json=payload).json()
+        assert ordinary["status"] == "not_found"
+        assert ordinary["answer"] == ""
+        assert ordinary["fit_assessment"] == "The indexed resources cover Philadelphia 311 services, not foreign capitals."
+        assert ordinary["assessment_status"] == "generated"
+        assert generator.question == payload["question"]
+        assert generator.sources
+
+        streamed = assessment_client.post("/api/v1/policy/answer", json=payload,
+                                           headers={"accept": "text/event-stream"})
+        assert streamed.status_code == 200
+        assert 'event: assessment' in streamed.text
+        assert '"assessment_status": "generated"' in streamed.text
+
+
 def test_policy_index_failure_does_not_block_scoring(tmp_path, ticket):
     with TestClient(create_app(Settings(policy_corpus=tmp_path / "missing.json"))) as broken:
         assert broken.post("/api/v1/predictions", json=ticket).status_code == 200
