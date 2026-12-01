@@ -256,7 +256,7 @@ function SourceCard({ source, numbers = [] }) {
     <a href={source.url} target="_blank" rel="noopener noreferrer">Open original guidance ↗</a></div>;
 }
 
-function PolicyPage({ ticket, go }) {
+function PolicyPage({ api, ticket, go }) {
   const suggestions = suggestedQuestions(ticket.category);
   const [question, setQuestion] = useState('');
   const [state, setState] = useState({ loading: false, error: null, result: null, asked: '', streamText: '', replacing: false });
@@ -439,7 +439,7 @@ function App({ password, onLock }) {
     const body = page === 'missing' ? <Unscorable ticket={selected} go={go} />
       : page === 'closed-record' ? <ClosedRecord ticket={selected} go={go} />
         : page === 'similar' ? <SimilarPage resource={similar} go={go} />
-          : page === 'policy' ? <PolicyPage key={selected.id} ticket={selected} go={go} />
+          : page === 'policy' ? <PolicyPage key={selected.id} api={api} ticket={selected} go={go} />
             : page === 'decision' ? <DecisionPage key={selected.id} ticket={selected} go={go} onSave={(entry) => { setLogs((previous) => [...previous, entry]); go('saved'); }} />
               : <TicketPage key={selected.id} ticket={selected} detail={detail} go={go} />;
     content = <><div className="crumb"><button className="textbtn" onClick={() => go(selected.status === 'Closed' ? 'closed' : 'queue')}>
