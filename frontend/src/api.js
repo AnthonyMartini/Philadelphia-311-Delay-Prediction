@@ -108,9 +108,9 @@ export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, ti
   }
 
   const policyStatuses = ['answered', 'not_found', 'unsupported', 'out_of_scope'];
-  async function askPolicy({ question, ticket = null }, { signal } = {}) {
-    const result = await request('/policy/answer', {
-      method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+  async function askPolicy({ question, ticket = null }, { signal, onEvent = () => {} } = {}) {
+    const response = await fetchImpl(`${base}/api/v1/policy/answer`, {
+      method: 'POST', signal, headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify({
         question: question.trim(),
         request_id: ticket?.id ?? null,
@@ -118,11 +118,65 @@ export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, ti
         agency_responsible: ticket?.dept ?? null,
       }),
     });
-    if (!policyStatuses.includes(result.status) || !Array.isArray(result.citations) || !Array.isArray(result.closest_sources)
-        || result.citations.some((citation, index) => citation.number !== index + 1 || !citation.source?.url)) {
+    if (!response.ok) {
+      let data;
+      try { data = await response.json(); } catch { data = null; }
+      throw new ApiError(errorMessage(data?.detail), response.status);
+    }
+    const contentType = response.headers?.get?.('content-type') ?? '';
+    if (!contentType.includes('text/event-stream')) {
+      const result = await response.json();
+      if (!policyStatuses.includes(result.status) || !Array.isArray(result.citations) || !Array.isArray(result.closest_sources)
+          || result.citations.some((citation, index) => citation.number !== index + 1 || !citation.source?.url)) {
+        throw new ApiError('The policy service returned an incomplete answer. Please retry.');
+      }
+      onEvent({ event: 'meta', data: result });
+      onEvent({ event: 'done', data: result });
+      return result;
+    }
+    if (!response.body) throw new ApiError('The policy service did not start an answer stream.');
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResult = null;
+    function dispatch(block) {
+      let event = 'message';
+      const data = [];
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+      }
+      if (!data.length) return;
+      const payload = JSON.parse(data.join('\n'));
+      if (event === 'done') finalResult = payload;
+      if (event === 'error') throw new ApiError(payload.message || 'Policy answer streaming failed.');
+      onEvent({ event, data: payload });
+    }
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer = (buffer + decoder.decode(value, { stream: !done })).replace(/\r\n/g, '\n');
+        let boundary;
+        while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+          dispatch(buffer.slice(0, boundary));
+          buffer = buffer.slice(boundary + 2);
+        }
+        if (done) break;
+      }
+      if (buffer.trim()) dispatch(buffer);
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+    if (!finalResult || !policyStatuses.includes(finalResult.status)
+        || !Array.isArray(finalResult.citations) || !Array.isArray(finalResult.closest_sources)
+        || finalResult.citations.some((citation, index) => citation.number !== index + 1 || !citation.source?.url)) {
       throw new ApiError('The policy service returned an incomplete answer. Please retry.');
     }
-    return result;
+    return finalResult;
   }
 
   return { getTickets, getRecord, getPrediction, getSimilar, scoreTickets, askPolicy };

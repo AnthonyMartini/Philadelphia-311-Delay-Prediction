@@ -1,8 +1,7 @@
-"""Retrieval-only policy guidance over a small corpus of official City of Philadelphia pages.
+"""Policy passage retrieval over a small corpus of official City of Philadelphia pages.
 
-Implements the rules in backend/ml/prompts/policy_qa_prompt.md without a generative model:
-the "answer" is the retrieved official excerpts themselves, each with a numbered citation.
-Pure Python (no new dependencies) so it fits the existing Vercel container.
+Uses pure Python BM25 ranking and returns cited excerpts as a useful answer and generation fallback.
+The optional generation step is implemented separately in backend/rag/generator.py.
 """
 from __future__ import annotations
 
@@ -39,7 +38,9 @@ _SYNONYMS = {
     "signal": "traffic", "stoplight": "traffic", "pothole": "pothole", "potholes": "pothole",
     "sla": "sla", "deadline": "sla", "window": "sla", "timeline": "sla", "late": "sla", "overdue": "sla",
     "lni": "l&i", "inspector": "inspection", "inspect": "inspection", "heat": "heat", "heating": "heat",
-    "status": "track", "tracking": "track", "lookup": "track", "escalate": "escalated", "escalation": "escalated",
+    "status": "track", "tracking": "track", "lookup": "track", "check": "track", "checking": "track",
+    "look": "track", "view": "track", "ticket": "track", "case": "track", "progress": "track",
+    "escalate": "escalated", "escalation": "escalated",
     "supervisor": "escalated", "homeless": "homelessness", "encampment": "homelessness",
     "twice": "multiple", "duplicate": "multiple", "duplicates": "multiple", "repeat": "multiple",
     "resubmit": "multiple", "days": "day", "fix": "repair", "fixed": "repair", "fixing": "repair", "long": "day", "past": "pass", "passed": "pass", "apartment": "residence", "house": "residence",
@@ -79,6 +80,9 @@ class Source:
     publisher: str
     url: str
     retrieved: str
+    audience: str = "resident"
+    scope: str = "Citywide public guidance"
+    status: str = "current"
 
 
 @dataclass(frozen=True)
@@ -109,7 +113,7 @@ class PolicyIndex:
     """Okapi BM25 over title + chunk text, with a small boost for chunks tagged to the ticket's category."""
 
     def __init__(self, corpus_path: Path = DEFAULT_CORPUS, k1: float = 1.4, b: float = 0.6,
-                 min_score: float = 2.5, relative_cutoff: float = 0.55):
+                 min_score: float = 1.25, relative_cutoff: float = 0.35):
         data = json.loads(Path(corpus_path).read_text(encoding="utf-8"))
         sources = {s["id"]: Source(**s) for s in data["sources"]}
         self.version = data["version"]
@@ -147,6 +151,10 @@ class PolicyIndex:
                 score *= 1.3
             elif agency_responsible and agency_responsible.casefold() in (d.casefold() for d in chunk.departments):
                 score *= 1.1
+            if chunk.source.status == "archived":
+                score *= 0.65
+            elif chunk.source.status == "scope_limited":
+                score *= 0.8
             hits.append(Hit(chunk, score))
         hits.sort(key=lambda hit: hit.score, reverse=True)
         return hits[:k]
@@ -164,7 +172,8 @@ class PolicyIndex:
             elif not relevant:
                 result = PolicyResult("not_found", NOT_FOUND, closest=_unique_sources(hits)[:3])
             else:
-                answer = " ".join(f"{hit.chunk.text} [{n}]" for n, hit in enumerate(relevant[:1], start=1))
+                answer = " ".join(_cite_each_sentence(hit.chunk.text, n)
+                                   for n, hit in enumerate(relevant[:1], start=1))
                 result = PolicyResult("answered", "Answered from indexed official sources.", answer, relevant)
             if result.answer and not citations_valid(result.answer, len(result.citations)):
                 result = PolicyResult("not_found", NOT_FOUND, closest=_unique_sources(hits)[:3])
@@ -174,11 +183,78 @@ class PolicyIndex:
 
 
 def citations_valid(answer: str, n_citations: int) -> bool:
-    """Every [n] must refer to a returned citation, and every sentence must carry one."""
-    cited = [int(n) for n in re.findall(r"\[(\d+)\]", answer)]
-    if not cited or any(n < 1 or n > n_citations for n in cited):
-        return False
-    return all(re.search(r"\[\d+\]", part) for part in re.split(r"(?<=\])\s+", answer.strip()) if part)
+    """Accept common citation placement while requiring valid citations on each sentence."""
+    return citation_validation_error(answer, n_citations) is None
+
+
+def normalize_citation_markers(answer: str) -> str:
+    """Convert named and grouped passage markers to the UI's numbered citation syntax."""
+    pattern = re.compile(r"\[(?:source\s*)?#?\s*(\d+(?:\s*,\s*#?\s*\d+)*)\]", re.I)
+    return pattern.sub(lambda match: " ".join(
+        f"[{number}]" for number in re.findall(r"\d+", match.group(1))), answer)
+
+
+def cite_answer_from_hits(answer: str, hits: list[Hit]) -> str | None:
+    """Attach a retrieved-passage citation to each sentence only when lexical support is strong."""
+    text = normalize_citation_markers(answer.strip())
+    text = re.sub(r"(?m)^\s*(?:[-*•]\s+|\d+[.)]\s+)", "", text)
+    text = re.sub(r"\[(\d+)\]", "", text)
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
+    if not sentences or not hits:
+        return None
+
+    docs = [set(tokenize(f"{hit.chunk.source.title} {hit.chunk.text}")) for hit in hits]
+    cited = []
+    for sentence in sentences:
+        terms = set(tokenize(sentence))
+        if not terms:
+            # Drop non-factual filler such as "Here's how."; it carries no sourceable claim.
+            continue
+        best = None
+        for index, doc in enumerate(docs):
+            shared = terms & doc
+            coverage = len(shared) / len(terms)
+            required = max(1, min(2, math.ceil(len(terms) * 0.2)))
+            if len(shared) < required:
+                continue
+            candidate = (coverage, len(shared), hits[index].score, index)
+            if best is None or candidate > best:
+                best = candidate
+        if best is None:
+            return None
+        citation = best[3] + 1
+        ending = sentence[-1] if sentence[-1] in ".!?" else ""
+        body = sentence[:-1].rstrip() if ending else sentence
+        cited.append(f"{body} [{citation}]{ending}")
+    return " ".join(cited) if cited else None
+
+
+def citation_validation_error(answer: str, n_citations: int) -> str | None:
+    """Return a safe reason when generated text fails the source citation checks."""
+    normalized = normalize_citation_markers(answer.strip())
+    cited = [int(number) for number in re.findall(r"\[(\d+)\]", normalized)]
+    if not cited:
+        return "missing_citation"
+    if any(number < 1 or number > n_citations for number in cited):
+        return "citation_out_of_range"
+
+    normalized = re.sub(r"(?m)^\s*(?:[-*•]\s+|\d+[.)]\s+)", "", normalized)
+    normalized = re.sub(r"[*`]", "", normalized)
+    normalized = re.sub(r"([.!?])[\"'’”)]*\s*((?:\[\d+\]\s*)+)",
+                        lambda match: f" {match.group(2).strip()}{match.group(1)}", normalized)
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", normalized) if part.strip()]
+    for sentence in sentences:
+        sentence = sentence.rstrip("\"'’”)]} ")
+        if not re.search(r"\[\d+\]\s*[.!?]?\s*$", sentence):
+            return "sentence_missing_citation"
+    return None
+
+
+def _cite_each_sentence(text: str, citation: int) -> str:
+    """Keep each sentence in a multi-sentence excerpt independently attributable."""
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    return " ".join(re.sub(r"([.!?])$", rf" [{citation}]\1", part) if re.search(r"[.!?]$", part)
+                     else f"{part} [{citation}]" for part in parts if part)
 
 
 def _unique_sources(hits: list[Hit]) -> list[Source]:

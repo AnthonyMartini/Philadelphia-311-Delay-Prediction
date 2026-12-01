@@ -89,7 +89,8 @@ Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/tickets/PHL-5761985/prediction'
 | GET | `/api/v1/tickets/{request_id}/prediction` | Score one saved historical ticket; optional `?include_explanation=false`. Unknown IDs return 404. |
 | GET | `/api/v1/tickets/{request_id}` | Inspect a held-out or training-reference record by its PHL request ID. |
 | GET | `/api/v1/tickets/{request_id}/similar?k=3` | Up to 10 comparable training-reference tickets closed strictly before the target's intake date. |
-| POST | `/api/v1/policy/answer` | Retrieval-only policy guidance: `{"question": "...", "request_id", "service_name", "agency_responsible", "k"}` returns cited excerpts from official City pages. |
+| POST | `/api/v1/policy/answer` | Grounded policy answer: retrieves cited excerpts and optionally generates an answer from them using Gemini. |
+| POST | `/api/v1/policy/answer/stream` | Same policy flow as server-sent events: sends source metadata first, then streams Gemini text deltas or a retrieval fallback. |
 | GET | `/api/v1/policy/sources` | The official pages in the policy index, with retrieval dates. |
 
 All input validation errors return HTTP 422 with a `detail` list identifying the offending field.
@@ -177,18 +178,29 @@ const displayPercent = Math.round(result.delay_probability * 100);
 // Render result.risk_band and result.explanation.contributions directly.
 ```
 
-## Policy guidance (retrieval-only RAG)
+## Policy guidance (grounded RAG)
 
 `backend/rag/` implements the "Should Have" policy question feature described in
-`ml/prompts/policy_qa_prompt.md`, without a generative model:
+`ml/prompts/policy_qa_prompt.md`:
 
-* `corpus.json` holds short, paraphrased summaries ("chunks") of 20 public phila.gov pages, each tagged
-  with the service categories and departments it covers and linked to its original URL and retrieval date.
+* `corpus.json` holds short, paraphrased summaries ("chunks") of official City pages and one publicly
+  posted local staff workflow. Each source includes audience, scope, status, URL, and retrieval date.
+  The Eastwick neighborhood workflow is explicitly scope-limited; it is not citywide policy. One archived
+  Philly311 blog is down-ranked behind current pages.
 * `retriever.py` ranks chunks with Okapi BM25 (pure Python, no new dependencies). A ticket's service
   category and department re-rank chunks that already match the question; they never create matches.
   A chunk must share at least two distinct terms with a multi-word question.
-* The response's `answer` is the best excerpt verbatim from the index, ending in `[1]`; supporting excerpts
-  are numbered `[2]`, `[3]`. Code checks that every citation number exists and every sentence is cited.
+* BM25 retrieves up to three relevant passages. It requires two distinct matching terms for multi-term
+  questions, with a lower minimum score (`1.25`, down from `2.5`) and a looser relative cutoff (`0.35`, down
+  from `0.55`). Common paraphrases for checking or tracking a case are normalized to the corpus wording.
+  When `GEMINI_API_KEY` is configured, the API sends only
+  those passages and the question to Google's Gemini `generateContent` endpoint. Generated answers
+  must cite returned passages, use at most four sentences, and pass citation validation. Otherwise, the
+  route returns the best indexed excerpt, with supporting excerpts cited in the response.
+* `method` is `generated` when a validated model answer is used and `retrieval_only` when generation is
+  disabled, unavailable, truncated, or fails citation validation. A `generation_status` of `truncated`
+  means Gemini stopped before completing its answer; the UI labels the verified retrieval-only fallback.
+  Retrieval-only fallback keeps policy answers available during model outages.
 * `status` is one of:
   * `answered`: cited excerpts were found.
   * `not_found`: returns "I can't find this in the indexed official sources." and the closest source titles.
@@ -196,7 +208,8 @@ const displayPercent = Math.round(result.delay_probability * 100);
     pages don't cover; the closest excerpts are returned for context.
   * `out_of_scope`: the question asks to deprioritize requests or treats ZIP codes or neighborhoods as
     causes of delay; this is refused.
-* Every question is logged (`phl311.policy` logger) with its status and retrieved chunk IDs.
+* Every question is logged (`phl311.policy` logger) with its status and retrieved chunk IDs. Generation
+  failures and citation-validation failures are logged without logging the provider key.
 
 Policy guidance never reads or changes delay scores. If the corpus fails to load, `/policy` routes return
 503 and prediction routes keep working. Set `PHL311_POLICY_CORPUS` to use a different corpus file.
@@ -222,6 +235,13 @@ Set environment variables before starting Uvicorn:
 | `PHL311_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API. |
 | `PHL311_MODEL_THREADS` | `1` | XGBoost threads per worker, from 1 to 64. |
 | `PHL311_POLICY_CORPUS` | `backend/rag/corpus.json` | Policy guidance index file. |
+| `GEMINI_API_KEY` | unset | Enables Gemini answer generation; keep this secret in the backend host's environment. |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini model used for policy answers. |
+
+For local development, put these settings in `backend/.env` (one `NAME=value` per line). The backend
+loads that file on startup without overriding environment variables already supplied by the shell.
+Restart the backend after changing the file. `backend/.env` is ignored by Git and is not copied into
+the production container; configure production secrets in the host's environment instead.
 
 For example, in PowerShell:
 

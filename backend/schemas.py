@@ -109,6 +109,9 @@ class PolicySource(BaseModel):
     publisher: str
     url: str
     retrieved: date
+    audience: str = "resident"
+    scope: str = "Citywide public guidance"
+    status: str = "current"
 
 
 class PolicyCitation(BaseModel):
@@ -126,7 +129,8 @@ class PolicyAnswer(BaseModel):
     answer: str
     citations: list[PolicyCitation]
     closest_sources: list[PolicySource]
-    method: Literal["retrieval_only"] = "retrieval_only"
+    method: Literal["generated", "retrieval_only"] = "retrieval_only"
+    generation_status: Literal["generated", "disabled", "failed", "skipped", "streaming", "truncated"] = "disabled"
     corpus_version: str
     disclaimer: str
 

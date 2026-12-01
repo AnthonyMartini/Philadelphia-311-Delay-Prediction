@@ -1,5 +1,6 @@
 """Exercise the HTTP contract against the real committed XGBoost model."""
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -12,11 +13,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from backend.ml import config as C  # noqa: E402
 from backend.main import Settings, create_app  # noqa: E402
 from backend.ml.scoring import read_tickets  # noqa: E402
+from backend.rag.generator import GenerationEvent, GenerationResult  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def client():
     with TestClient(create_app(Settings())) as test_client:
+        # Keep ordinary API contract tests independent of a developer's Gemini key.
+        # Provider behavior is covered by dedicated generator tests below.
+        test_client.app.state.policy_generator = None
         yield test_client
 
 
@@ -37,7 +42,7 @@ def test_openapi(client):
         "/api/v1/predictions", "/api/v1/predictions/batch",
         "/api/v1/tickets", "/api/v1/tickets/{request_id}/prediction",
         "/api/v1/tickets/{request_id}", "/api/v1/tickets/{request_id}/similar",
-        "/api/v1/policy/answer", "/api/v1/policy/sources",
+        "/api/v1/policy/answer", "/api/v1/policy/answer/stream", "/api/v1/policy/sources",
     }
     assert client.get("/docs").status_code == 200
 
@@ -246,7 +251,7 @@ def test_policy_answer_returns_cited_official_excerpts(client):
     assert body["status"] == "answered"
     assert body["method"] == "retrieval_only"
     assert body["request_id"] == "PHL-5643728"
-    assert body["citations"] and body["answer"].endswith("[1]")
+    assert body["citations"] and re.search(r"\[1\]\.?$", body["answer"])
     assert [c["number"] for c in body["citations"]] == list(range(1, len(body["citations"]) + 1))
     assert all(c["source"]["url"].startswith("https://www.phila.gov/") for c in body["citations"])
     assert "li-response" in body["citations"][0]["chunk_id"]
@@ -268,6 +273,34 @@ def test_policy_validation_and_sources(client):
     assert client.post("/api/v1/policy/answer", json={"question": "status", "extra": 1}).status_code == 422
     sources = client.get("/api/v1/policy/sources").json()
     assert sources["corpus_version"] and len(sources["sources"]) >= 10
+
+
+def test_policy_generation_cutoff_is_exposed_with_retrieval_fallback():
+    class TruncatedGenerator:
+        enabled = True
+
+        def generate(self, *_args):
+            return GenerationResult(finish_reason="MAX_TOKENS")
+
+        def stream(self, *_args):
+            yield GenerationEvent(text="L&I's response time varies")
+            yield GenerationEvent(finish_reason="MAX_TOKENS")
+
+    with TestClient(create_app(Settings())) as cutoff_client:
+        cutoff_client.app.state.policy_generator = TruncatedGenerator()
+        payload = {"question": "How long does L&I take to respond to a maintenance complaint?"}
+
+        ordinary = cutoff_client.post("/api/v1/policy/answer", json=payload).json()
+        assert ordinary["generation_status"] == "truncated"
+        assert ordinary["method"] == "retrieval_only"
+        assert re.search(r"\[1\]\.?$", ordinary["answer"])
+
+        streamed = cutoff_client.post("/api/v1/policy/answer", json=payload,
+                                      headers={"accept": "text/event-stream"})
+        assert streamed.status_code == 200
+        assert 'event: token\ndata: {"text": "L&I\'s response time varies"}' in streamed.text
+        assert 'event: replace' in streamed.text
+        assert '"generation_status": "truncated"' in streamed.text
 
 
 def test_policy_index_failure_does_not_block_scoring(tmp_path, ticket):

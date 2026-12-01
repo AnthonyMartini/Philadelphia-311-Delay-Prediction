@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { citationParts, policyStatusLabels, suggestedQuestions } from '../src/policy.js';
+import { citationParts, suggestedQuestions } from '../src/policy.js';
 
 test('suggested questions lead with the ticket category and always include general questions', () => {
   const questions = suggestedQuestions('Abandoned Vehicle');
@@ -14,8 +14,4 @@ test('citationParts splits answer text and citation markers', () => {
     { text: 'One fact. ' }, { cite: 1 }, { text: ' Two. ' }, { cite: 2 },
   ]);
   assert.deepEqual(citationParts(''), []);
-});
-
-test('every backend status has a label', () => {
-  for (const status of ['answered', 'not_found', 'unsupported', 'out_of_scope']) assert.ok(policyStatusLabels[status]);
 });

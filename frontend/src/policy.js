@@ -37,10 +37,3 @@ export function citationParts(answer = '') {
     return match ? { cite: Number(match[1]) } : { text: part };
   });
 }
-
-export const policyStatusLabels = {
-  answered: 'From official City sources',
-  not_found: 'Not in indexed sources',
-  unsupported: 'Not covered by public sources',
-  out_of_scope: 'Outside policy guidance',
-};

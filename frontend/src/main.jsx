@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createApiClient } from './api.js';
 import { filterTickets, formatDate, percent, riskClass, ticketFromRecord } from './tickets.js';
-import { citationParts, policyStatusLabels, suggestedQuestions } from './policy.js';
+import { citationParts, suggestedQuestions } from './policy.js';
 import { useResource, useTickets } from './useTickets.js';
 import './styles.css';
 
@@ -209,14 +209,14 @@ function CitedText({ answer, citations }) {
 
 function SourceCard({ source, numbers = [] }) {
   return <div className="sourcecard"><h3>{numbers.map((n) => `[${n}]`).join(' ')}{numbers.length ? ' ' : ''}{source.title}</h3>
-    <p className="muted">{source.publisher} · retrieved {formatDate(source.retrieved)}</p>
+    <p className="muted">{source.publisher} · {source.audience === 'staff' ? 'Staff workflow' : source.audience === 'both' ? 'Staff and resident guidance' : 'Public guidance'} · {source.status === 'scope_limited' ? source.scope : source.status === 'archived' ? 'Archived source' : 'Citywide'} · retrieved {formatDate(source.retrieved)}</p>
     <a href={source.url} target="_blank" rel="noopener noreferrer">Open original guidance ↗</a></div>;
 }
 
 function PolicyPage({ ticket, go }) {
   const suggestions = suggestedQuestions(ticket.category);
-  const [question, setQuestion] = useState(suggestions[0]);
-  const [state, setState] = useState({ loading: false, error: null, result: null, asked: '' });
+  const [question, setQuestion] = useState('');
+  const [state, setState] = useState({ loading: false, error: null, result: null, asked: '', streamText: '' });
   const controller = useRef(null);
 
   function ask(text = question) {
@@ -225,26 +225,37 @@ function PolicyPage({ ticket, go }) {
     controller.current?.abort();
     const current = controller.current = new AbortController();
     setQuestion(trimmed);
-    setState({ loading: true, error: null, result: null, asked: trimmed });
-    api.askPolicy({ question: trimmed, ticket }, { signal: current.signal })
-      .then((result) => { if (!current.signal.aborted) setState({ loading: false, error: null, result, asked: trimmed }); })
-      .catch((error) => { if (!current.signal.aborted) setState({ loading: false, error, result: null, asked: trimmed }); });
+    setState({ loading: true, error: null, result: null, asked: trimmed, streamText: '' });
+    api.askPolicy({ question: trimmed, ticket }, {
+      signal: current.signal,
+      onEvent: ({ event, data }) => {
+        if (current.signal.aborted) return;
+        if (event === 'meta') setState((prev) => ({ ...prev, result: data, streamText: data.answer || '' }));
+        else if (event === 'token') setState((prev) => ({ ...prev, streamText: prev.streamText + data.text }));
+        else if (event === 'replace') setState((prev) => ({ ...prev, streamText: data.text }));
+        else if (event === 'done') setState((prev) => ({ ...prev, loading: false, result: data, streamText: data.answer }));
+      },
+    }).then((result) => { if (!current.signal.aborted) setState((prev) => ({ ...prev, loading: false, error: null, result, streamText: result.answer })); })
+      .catch((error) => { if (!current.signal.aborted) setState({ loading: false, error, result: null, asked: trimmed, streamText: '' }); });
   }
-  useEffect(() => { ask(suggestions[0]); return () => controller.current?.abort(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => controller.current?.abort(), []);
 
   const { result } = state;
   const cited = result?.citations ?? [];
   let answer = null;
-  if (state.loading) answer = <div role="status"><span className="sourcetag">SEARCHING OFFICIAL SOURCES…</span><div className="loading" /></div>;
+  if (state.loading && state.streamText) answer = <><CitedText answer={state.streamText} citations={cited} />
+    {result?.generation_status === 'streaming' && <p className="muted small">Drafting from retrieved sources…</p>}</>;
+  else if (state.loading) answer = null;
   else if (state.error) answer = <div role="alert"><span className="pill high">Guidance unavailable</span>
     <p className="muted">{state.error.message}</p><Button onClick={() => ask(state.asked)}>Retry</Button></div>;
-  else if (result?.status === 'answered') answer = <><span className="sourcetag">{policyStatusLabels.answered.toUpperCase()}</span>
+  else if (result?.status === 'answered') answer = <>
+    {result.generation_status === 'truncated' && <Notice type="warning">Gemini stopped before it could finish a cited answer. Showing the verified retrieved guidance instead.</Notice>}
     <CitedText answer={result.answer} citations={cited} />
     {cited.length > 1 && <><p className="muted small">Related excerpts</p>{cited.slice(1).map((citation) =>
       <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref" href={citation.source.url}
         target="_blank" rel="noopener noreferrer">[{citation.number}]</a></p>)}</>}
     <p className="muted small">This does not guarantee a completion date or identify a crew.</p></>;
-  else if (result) answer = <><span className={`pill ${result.status === 'not_found' ? 'medium' : 'high'}`}>{policyStatusLabels[result.status]}</span>
+  else if (result) answer = <>
     <h3 className="score-progress">{result.status === 'not_found' ? 'No verified instruction available.' : 'No verified answer for this question.'}</h3>
     <p>{result.message}</p>
     {cited.map((citation) => <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref"
@@ -260,18 +271,19 @@ function PolicyPage({ ticket, go }) {
     sourceCards.set(citation.source.id, card);
   }
   if (!cited.length) for (const source of result?.closest_sources ?? []) sourceCards.set(source.id, { source, numbers: [] });
+  const showAnswer = Boolean(state.error || state.streamText || (!state.loading && result));
   return <div className="grid policygrid"><section className="card"><h2>Policy guidance</h2>
-    <p className="muted small">Searches summaries of official City of Philadelphia pages and returns cited excerpts. No text is generated.</p>
+    <p className="muted small">RAG retrieves relevant City guidance and streams a cited Gemini answer grounded in those passages when available.</p>
     <label htmlFor="question">Operational question</label>
-    <textarea id="question" value={question} maxLength={500} onChange={(e) => setQuestion(e.target.value)}
+    <textarea id="question" value={question} placeholder="Ask about City services or policy…" maxLength={500} onChange={(e) => setQuestion(e.target.value)}
       onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ask(); }} />
     <div className="chips">{suggestions.map((text) => <button key={text} type="button" className="chip" onClick={() => ask(text)}>{text}</button>)}</div>
-    <Button primary disabled={question.trim().length < 3 || state.loading} onClick={() => ask()}>Search official guidance</Button>
-    <div className="answer score-progress" aria-live="polite">{answer}</div>
+    <Button primary disabled={question.trim().length < 3 || state.loading} onClick={() => ask()}>{state.loading ? 'Retrieving and drafting…' : 'Ask RAG for cited guidance'}</Button>
+    {showAnswer && <div className="answer score-progress" aria-live="polite">{answer}</div>}
   </section><aside className="card"><h2>Official public guidance</h2>
     <p className="muted small">{result?.disclaimer ?? 'Sources appear here after a search. The prediction model runs separately.'}</p>
     {[...sourceCards.values()].map(({ source, numbers }) => <SourceCard key={source.id} source={source} numbers={numbers} />)}
-    {result && <p className="muted small">Index version {result.corpus_version} · retrieval only</p>}</aside></div>;
+    {result && <p className="muted small">Index version {result.corpus_version} · {result.generation_status === 'generated' ? 'Gemini answer grounded in retrieved excerpts' : result.generation_status === 'streaming' ? 'Gemini is drafting from retrieved passages…' : result.generation_status === 'skipped' ? 'Gemini not called: retrieval found no suitable passage' : result.generation_status === 'truncated' ? 'Gemini stopped early: showing retrieved excerpt' : result.generation_status === 'failed' ? 'Gemini failed: showing retrieved excerpt' : 'Gemini disabled: showing retrieved excerpt'}</p>}</aside></div>;
 }
 
 const actions = ['Request expedited review', 'Confirm standard processing', 'Request more information'];

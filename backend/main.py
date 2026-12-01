@@ -1,4 +1,5 @@
 """Run from the repository root: python -m uvicorn backend.main:app."""
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -6,10 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+
+# Load local backend settings without overriding variables already supplied by the shell or host.
+load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
 try:
     from .ml import config as C
@@ -21,13 +26,17 @@ try:
                           PolicyAnswer, PolicyCitation, PolicyQuestion, PolicySource, PolicySourceList,
                           Prediction, PredictionRequest, SimilarTicketResponse, TicketInput)
     from .service import InputError, PredictionService
-    from .rag.retriever import PolicyIndex
+    from .rag.retriever import (PolicyIndex, citations_valid, citation_validation_error,
+                                cite_answer_from_hits, normalize_citation_markers)
+    from .rag.generator import PolicyGenerator, TRUNCATED_FINISH_REASONS
 except ImportError:
     from schemas import (BatchPredictionRequest, BatchPredictionResponse, DemoTicket, DemoTicketPage,
                          PolicyAnswer, PolicyCitation, PolicyQuestion, PolicySource, PolicySourceList,
                          Prediction, PredictionRequest, SimilarTicketResponse, TicketInput)
     from service import InputError, PredictionService
-    from rag.retriever import PolicyIndex
+    from rag.retriever import (PolicyIndex, citations_valid, citation_validation_error,
+                               cite_answer_from_hits, normalize_citation_markers)
+    from rag.generator import PolicyGenerator, TRUNCATED_FINISH_REASONS
 
 log = logging.getLogger("phl311.api")
 POLICY_DISCLAIMER = ("Excerpts are short summaries of public City of Philadelphia pages, not a live status "
@@ -74,7 +83,12 @@ def get_policy(request: Request) -> PolicyIndex:
 
 def _source(source) -> PolicySource:
     return PolicySource(id=source.id, title=source.title, publisher=source.publisher,
-                        url=source.url, retrieved=source.retrieved)
+                        url=source.url, retrieved=source.retrieved, audience=source.audience,
+                        scope=source.scope, status=source.status)
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -91,11 +105,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (OSError, ValueError, KeyError) as error:
             log.error("Policy index failed to load: %s", error)
             app.state.policy = None
+        app.state.policy_generator = PolicyGenerator()
         try:
             yield
         finally:
             app.state.service = None
             app.state.policy = None
+            app.state.policy_generator = None
 
     app = FastAPI(
         title="Philadelphia 311 Delay Prediction API", version="1.0.0", lifespan=lifespan,
@@ -104,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.service = None
     app.state.policy = None
+    app.state.policy_generator = None
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
                        allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
@@ -158,18 +175,103 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="Historical reference tickets are not installed")
         return service.similar(ticket, k)
 
-    @app.post("/api/v1/policy/answer", response_model=PolicyAnswer, tags=["Policy guidance"])
-    def policy_answer(payload: PolicyQuestion, policy: PolicyIndex = Depends(get_policy)):
-        """Retrieval-only answer: returns cited excerpts from indexed official pages, never a generated claim."""
+    def prepare_policy_answer(payload: PolicyQuestion, request: Request, policy: PolicyIndex):
         result = policy.answer(payload.question, payload.service_name, payload.agency_responsible, payload.k)
-        return PolicyAnswer(
+        generation_status = "skipped"
+        generator = request.app.state.policy_generator
+        if result.status == "answered":
+            generation_status = "streaming" if generator is not None and generator.enabled else "disabled"
+        response = PolicyAnswer(
             request_id=payload.request_id, status=result.status, message=result.message, answer=result.answer,
             citations=[PolicyCitation(number=n, chunk_id=hit.chunk.id, excerpt=hit.chunk.text,
                                       score=round(hit.score, 3), source=_source(hit.chunk.source))
                        for n, hit in enumerate(result.citations, start=1)],
             closest_sources=[_source(source) for source in result.closest],
+            method="retrieval_only",
+            generation_status=generation_status,
             corpus_version=policy.version, disclaimer=POLICY_DISCLAIMER,
         )
+        return result, response, generator
+
+    @app.post("/api/v1/policy/answer", response_model=PolicyAnswer, tags=["Policy guidance"])
+    def policy_answer(payload: PolicyQuestion, request: Request, policy: PolicyIndex = Depends(get_policy)):
+        """Answer from retrieved City excerpts, with safe retrieval-only fallback."""
+        if "text/event-stream" in request.headers.get("accept", ""):
+            return policy_answer_stream_response(payload, request, policy)
+        result, response, generator = prepare_policy_answer(payload, request, policy)
+        if response.generation_status == "streaming":
+            response.generation_status = "failed"
+            generated = generator.generate(payload.question, result.citations,
+                                           payload.service_name, payload.agency_responsible)
+            if generated.answer:
+                response.answer = generated.answer
+                response.method = "generated"
+                response.generation_status = "generated"
+                log.info("policy_generation_used citations=%s", [hit.chunk.id for hit in result.citations])
+            else:
+                response.generation_status = "truncated" if generated.truncated else "failed"
+                log.info("policy_generation_fallback reason=%s",
+                         generated.finish_reason or "unavailable_or_invalid")
+        return response
+
+    def policy_answer_stream_response(payload: PolicyQuestion, request: Request, policy: PolicyIndex):
+        result, prepared, generator = prepare_policy_answer(payload, request, policy)
+
+        def events():
+            streaming = prepared.generation_status == "streaming"
+            if streaming:
+                prepared.answer = ""
+            yield _sse("meta", prepared.model_dump(mode="json"))
+            if streaming:
+                pieces = []
+                finish_reason = None
+                try:
+                    for event in generator.stream(payload.question, result.citations,
+                                                  payload.service_name, payload.agency_responsible):
+                        if event.text:
+                            pieces.append(event.text)
+                            yield _sse("token", {"text": event.text})
+                        if event.finish_reason:
+                            finish_reason = event.finish_reason
+                    generated = normalize_citation_markers("".join(pieces).strip())
+                    citation_repaired = False
+                    if finish_reason in TRUNCATED_FINISH_REASONS:
+                        prepared.answer = result.answer
+                        prepared.generation_status = "truncated"
+                        yield _sse("replace", {"text": result.answer})
+                        log.warning("policy_generation_truncated finish_reason=%s", finish_reason)
+                    else:
+                        if generated and not citations_valid(generated, len(result.citations)):
+                            repaired = cite_answer_from_hits(generated, result.citations)
+                            if repaired:
+                                generated, citation_repaired = repaired, True
+                        if generated and citations_valid(generated, len(result.citations)):
+                            prepared.answer = generated
+                            prepared.method = "generated"
+                            prepared.generation_status = "generated"
+                            log.info("policy_generation_used citations=%s citation_repaired=%s",
+                                     [hit.chunk.id for hit in result.citations], citation_repaired)
+                        else:
+                            prepared.answer = result.answer
+                            prepared.generation_status = "failed"
+                            yield _sse("replace", {"text": result.answer})
+                            reason = citation_validation_error(generated, len(result.citations)) if generated else "empty_response"
+                            log.warning("policy_generation_rejected reason=%s finish_reason=%s", reason, finish_reason)
+                except Exception as error:
+                    prepared.answer = result.answer
+                    prepared.generation_status = "failed"
+                    yield _sse("replace", {"text": result.answer})
+                    log.warning("policy_generation_failed error=%s", type(error).__name__)
+            yield _sse("done", prepared.model_dump(mode="json"))
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/api/v1/policy/answer/stream", tags=["Policy guidance"])
+    def policy_answer_stream(payload: PolicyQuestion, request: Request,
+                             policy: PolicyIndex = Depends(get_policy)):
+        """Explicit server-sent events endpoint for policy answers."""
+        return policy_answer_stream_response(payload, request, policy)
 
     @app.get("/api/v1/policy/sources", response_model=PolicySourceList, tags=["Policy guidance"])
     def policy_sources(policy: PolicyIndex = Depends(get_policy)):
