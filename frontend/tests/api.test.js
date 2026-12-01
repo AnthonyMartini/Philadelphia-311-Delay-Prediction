@@ -82,13 +82,13 @@ test('base URLs and ticket IDs are composed safely', async () => {
 
 test('site password is sent on every API request after unlock', async () => {
   let sent;
-  const api = createApiClient({ password: 'AI_Apps_2026', fetchImpl: async (url, options) => {
+  const api = createApiClient({ password: 'test-site-password', fetchImpl: async (url, options) => {
     sent = { url, headers: options.headers };
     return response({ access: 'granted' });
   } });
   await api.checkAccess();
   assert.equal(sent.url, '/api/v1/access');
-  assert.equal(sent.headers['X-App-Password'], 'AI_Apps_2026');
+  assert.equal(sent.headers['X-App-Password'], 'test-site-password');
 });
 
 test('network errors produce an actionable message', async () => {

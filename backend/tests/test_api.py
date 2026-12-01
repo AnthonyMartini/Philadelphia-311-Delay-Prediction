@@ -1,5 +1,6 @@
 """Exercise the HTTP contract against the real committed XGBoost model."""
 import json
+import os
 import re
 import shutil
 import sys
@@ -10,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+os.environ.setdefault("PHL311_SITE_PASSWORD", "test-site-password")
 from backend.ml import config as C  # noqa: E402
 from backend.main import Settings, create_app  # noqa: E402
 from backend.ml.scoring import read_tickets  # noqa: E402
@@ -48,13 +50,19 @@ def test_openapi(client):
 
 
 def test_site_password_protects_every_backend_route():
-    with TestClient(create_app(Settings(site_password="AI_Apps_2026"))) as protected_client:
+    with TestClient(create_app(Settings(site_password="test-site-password"))) as protected_client:
         assert protected_client.get("/api/v1/access").status_code == 401
         assert protected_client.get("/docs").status_code == 401
         assert protected_client.get("/api/v1/access", headers={"X-App-Password": "wrong"}).status_code == 401
-        granted = protected_client.get("/api/v1/access", headers={"X-App-Password": "AI_Apps_2026"})
+        granted = protected_client.get("/api/v1/access", headers={"X-App-Password": "test-site-password"})
         assert granted.status_code == 200
         assert granted.json() == {"access": "granted"}
+
+
+def test_site_password_environment_variable_is_required(monkeypatch):
+    monkeypatch.delenv("PHL311_SITE_PASSWORD", raising=False)
+    with pytest.raises(ValueError, match="PHL311_SITE_PASSWORD"):
+        Settings.from_env()
 
 
 def test_prediction_and_shap(client, ticket):

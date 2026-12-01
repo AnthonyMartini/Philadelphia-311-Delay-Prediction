@@ -59,6 +59,9 @@ class Settings:
 
     @classmethod
     def from_env(cls):
+        site_password = os.environ.get("PHL311_SITE_PASSWORD", "").strip()
+        if not site_password:
+            raise ValueError("PHL311_SITE_PASSWORD must be set before starting the backend")
         return cls(
             art_dir=Path(os.environ.get("PHL311_ARTIFACT_DIR", str(C.ART_DIR))).resolve(),
             cors_origins=tuple(origin.strip() for origin in os.environ.get(
@@ -66,7 +69,7 @@ class Settings:
             model_threads=int(os.environ.get("PHL311_MODEL_THREADS", "1")),
             connection_string=os.environ.get("CONN_STRING"),
             policy_corpus=Path(os.environ.get("PHL311_POLICY_CORPUS", str(cls.policy_corpus))).resolve(),
-            site_password=os.environ.get("PHL311_SITE_PASSWORD", "AI_Apps_2026") or None,
+            site_password=site_password,
         )
 
 
