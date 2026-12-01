@@ -238,6 +238,7 @@ Set environment variables before starting Uvicorn:
 | `PHL311_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API. |
 | `PHL311_MODEL_THREADS` | `1` | XGBoost threads per worker, from 1 to 64. |
 | `PHL311_POLICY_CORPUS` | `backend/rag/corpus.json` | Policy guidance index file. |
+| `PHL311_SITE_PASSWORD` | `AI_Apps_2026` | Password required for every backend route; set a different value in production. |
 | `GEMINI_API_KEY` | unset | Enables Gemini answer generation; keep this secret in the backend host's environment. |
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini model used for policy answers. |
 

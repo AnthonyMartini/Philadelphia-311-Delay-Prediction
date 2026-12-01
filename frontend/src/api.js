@@ -24,8 +24,12 @@ export function errorMessage(detail) {
   return 'The prediction service could not complete this request.';
 }
 
-export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, timeoutMs = 20000 } = {}) {
+export function createApiClient({ baseUrl = '', password = '', fetchImpl = globalThis.fetch, timeoutMs = 20000 } = {}) {
   const base = baseUrl.replace(/\/+$/, '');
+
+  function withPassword(headers = {}) {
+    return password ? { ...headers, 'X-App-Password': password } : headers;
+  }
 
   async function request(path, { signal, ...options } = {}) {
     const controller = new AbortController();
@@ -35,7 +39,9 @@ export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, ti
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     try {
-      const response = await fetchImpl(`${base}/api/v1${path}`, { ...options, signal: controller.signal });
+      const response = await fetchImpl(`${base}/api/v1${path}`, {
+        ...options, headers: withPassword(options.headers), signal: controller.signal,
+      });
       let data;
       try { data = await response.json(); }
       catch {
@@ -58,6 +64,7 @@ export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, ti
   const getRecord = (id, options) => request(`/tickets/${encodeURIComponent(id)}`, options);
   const getPrediction = (id, options) => request(`/tickets/${encodeURIComponent(id)}/prediction`, options);
   const getSimilar = (id, options) => request(`/tickets/${encodeURIComponent(id)}/similar`, options);
+  const checkAccess = (options) => request('/access', options);
 
   async function getTickets({ page = 0, pageSize = 25, status = 'open', signal } = {}) {
     const offset = page * pageSize;
@@ -110,7 +117,7 @@ export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, ti
   const policyStatuses = ['answered', 'not_found', 'unsupported', 'out_of_scope'];
   async function askPolicy({ question, ticket = null }, { signal, onEvent = () => {} } = {}) {
     const response = await fetchImpl(`${base}/api/v1/policy/answer`, {
-      method: 'POST', signal, headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      method: 'POST', signal, headers: withPassword({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
       body: JSON.stringify({
         question: question.trim(),
         request_id: ticket?.id ?? null,
@@ -179,5 +186,5 @@ export function createApiClient({ baseUrl = '', fetchImpl = globalThis.fetch, ti
     return finalResult;
   }
 
-  return { getTickets, getRecord, getPrediction, getSimilar, scoreTickets, askPolicy };
+  return { getTickets, getRecord, getPrediction, getSimilar, scoreTickets, askPolicy, checkAccess };
 }

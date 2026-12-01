@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createApiClient } from './api.js';
 import { filterTickets, formatDate, percent, riskClass, ticketFromRecord } from './tickets.js';
@@ -6,7 +6,8 @@ import { citationParts, suggestedQuestions } from './policy.js';
 import { useResource, useTickets } from './useTickets.js';
 import './styles.css';
 
-const api = createApiClient({ baseUrl: import.meta.env.VITE_API_BASE_URL ?? '' });
+const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? '';
+const passwordStorageKey = 'phl311-site-password';
 const pages = ['queue', 'closed', 'ticket', 'closed-record', 'similar', 'policy', 'decision', 'saved', 'missing', 'log'];
 const ticketPages = ['ticket', 'closed-record', 'similar', 'policy', 'decision', 'missing'];
 const navItems = [['queue', 'Review Queue', '▦'], ['closed', 'Closed Tickets', '▤'], ['log', 'Action Log', '☷']];
@@ -35,6 +36,37 @@ function Loading({ children = 'Loading tickets…' }) {
 function Failure({ title = 'Request unavailable', message, retry, children }) {
   return <section className="card state" role="alert"><h2>{title}</h2><p className="muted">{message}</p>
     <div className="actions">{retry && <Button primary onClick={retry}>Retry</Button>}{children}</div></section>;
+}
+function PasswordGate({ onUnlock }) {
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [checking, setChecking] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    setChecking(true); setError('');
+    try {
+      await createApiClient({ baseUrl: apiBaseUrl, password }).checkAccess();
+      sessionStorage.setItem(passwordStorageKey, password);
+      onUnlock(password);
+    } catch (requestError) {
+      setError(requestError.status === 401 ? 'That password is not correct.' : requestError.message);
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  return <main className="password-gate"><section className="password-card">
+    <img className="app-logo" src={`${import.meta.env.BASE_URL}311-logo.png`} alt="" width="40" height="40" />
+    <p className="eyebrow">Restricted access</p><h1>Philadelphia 311 Delay Insight</h1>
+    <p className="muted">Enter the site password to access the dispatcher workspace.</p>
+    <form onSubmit={submit}><label htmlFor="site-password">Password</label>
+      <input id="site-password" type="password" autoComplete="current-password" value={password}
+        onChange={(event) => setPassword(event.target.value)} autoFocus required />
+      {error && <p className="error" role="alert">{error}</p>}
+      <Button primary type="submit" disabled={!password || checking}>{checking ? 'Checking…' : 'Unlock workspace'}</Button>
+    </form>
+  </section></main>;
 }
 function Fields({ items }) {
   return <div className="meta">{items.map(([label, value]) => <div key={label}>
@@ -342,7 +374,8 @@ function ActionLog({ logs, exportLog, go }) {
     </section></>;
 }
 
-function App() {
+function App({ password, onLock }) {
+  const api = useMemo(() => createApiClient({ baseUrl: apiBaseUrl, password }), [password]);
   const [route, setRoute] = useState(readRoute);
   const data = useTickets(api, route.page === 'closed');
   const [logs, setLogs] = useState([]);
@@ -422,7 +455,7 @@ function App() {
     className={`navbutton ${activeSection === key ? 'active' : ''}`} aria-current={activeSection === key ? 'page' : undefined} onClick={() => go(key)}>
     <span aria-hidden="true">{icon}</span>{label}</button>)}</aside><div className="workspace">
     <header className="topbar"><div className="topbar-brand"><img className="app-logo" src={`${import.meta.env.BASE_URL}311-logo.png`} alt="" width="40" height="40" />
-      <strong>Philadelphia 311 Delay Insight</strong></div><div><span>Dispatcher view</span><b className="avatar">DD</b></div></header>
+      <strong>Philadelphia 311 Delay Insight</strong></div><div><span>Dispatcher view</span><button className="lock-button" onClick={onLock}>Lock</button><b className="avatar">DD</b></div></header>
     <main className="content"><div className="dataset-banner"><div><span className="sourcetag">HISTORICAL DATA · MODEL ESTIMATES</span>
       <p>Saved Philadelphia 311 requests. Status reflects the export; this is not a live City queue.</p></div>
       <Button disabled={data.loading || data.scoring} onClick={data.reload}>Reload tickets</Button></div>
@@ -431,4 +464,13 @@ function App() {
     </main></div>{message && <div className="toast" role="status">{message}</div>}</div>;
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+function ProtectedApp() {
+  const [password, setPassword] = useState(() => sessionStorage.getItem(passwordStorageKey) ?? '');
+  function lock() {
+    sessionStorage.removeItem(passwordStorageKey);
+    setPassword('');
+  }
+  return password ? <App password={password} onLock={lock} /> : <PasswordGate onUnlock={setPassword} />;
+}
+
+createRoot(document.getElementById('root')).render(<ProtectedApp />);

@@ -80,6 +80,17 @@ test('base URLs and ticket IDs are composed safely', async () => {
   assert.equal(observed, 'https://api.example/api/v1/tickets/PHL-1%2Fextra');
 });
 
+test('site password is sent on every API request after unlock', async () => {
+  let sent;
+  const api = createApiClient({ password: 'AI_Apps_2026', fetchImpl: async (url, options) => {
+    sent = { url, headers: options.headers };
+    return response({ access: 'granted' });
+  } });
+  await api.checkAccess();
+  assert.equal(sent.url, '/api/v1/access');
+  assert.equal(sent.headers['X-App-Password'], 'AI_Apps_2026');
+});
+
 test('network errors produce an actionable message', async () => {
   const api = createApiClient({ fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });
   await assert.rejects(api.getTickets(), /backend is running/);

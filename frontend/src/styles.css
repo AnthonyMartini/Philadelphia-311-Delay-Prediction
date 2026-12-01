@@ -210,6 +210,44 @@ a:focus-visible {
   font-weight: 700;
   margin-left: 10px;
 }
+.lock-button {
+  margin-left: 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 5px 9px;
+  background: #fff;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+}
+.lock-button:hover { border-color: #b8c6f9; color: var(--blue); }
+.password-gate {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  padding: 24px;
+  background: radial-gradient(circle at 16% 14%, #e6ecff 0, transparent 31%), var(--bg);
+}
+.password-card {
+  width: min(100%, 410px);
+  padding: 32px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 20px 60px #18233f18;
+}
+.password-card .app-logo { margin-bottom: 20px; }
+.password-card h1 { font-size: 26px; }
+.password-card form { display: grid; gap: 10px; margin-top: 25px; }
+.password-card input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: #fff;
+}
+.password-card input:focus { border-color: var(--blue); }
+.password-card .btn { justify-self: start; margin-top: 6px; }
 .prototype {
   padding: 9px 38px;
   background: #eef2ff;

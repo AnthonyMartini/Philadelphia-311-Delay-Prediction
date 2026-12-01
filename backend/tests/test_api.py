@@ -42,9 +42,19 @@ def test_openapi(client):
         "/api/v1/predictions", "/api/v1/predictions/batch",
         "/api/v1/tickets", "/api/v1/tickets/{request_id}/prediction",
         "/api/v1/tickets/{request_id}", "/api/v1/tickets/{request_id}/similar",
-        "/api/v1/policy/answer", "/api/v1/policy/answer/stream", "/api/v1/policy/sources",
+        "/api/v1/policy/answer", "/api/v1/policy/answer/stream", "/api/v1/policy/sources", "/api/v1/access",
     }
     assert client.get("/docs").status_code == 200
+
+
+def test_site_password_protects_every_backend_route():
+    with TestClient(create_app(Settings(site_password="AI_Apps_2026"))) as protected_client:
+        assert protected_client.get("/api/v1/access").status_code == 401
+        assert protected_client.get("/docs").status_code == 401
+        assert protected_client.get("/api/v1/access", headers={"X-App-Password": "wrong"}).status_code == 401
+        granted = protected_client.get("/api/v1/access", headers={"X-App-Password": "AI_Apps_2026"})
+        assert granted.status_code == 200
+        assert granted.json() == {"access": "granted"}
 
 
 def test_prediction_and_shap(client, ticket):

@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,7 @@ class Settings:
     model_threads: int = 1
     connection_string: str | None = None
     policy_corpus: Path = Path(__file__).resolve().parent / "rag" / "corpus.json"
+    site_password: str | None = None
 
     def __post_init__(self):
         if not 1 <= self.model_threads <= 64:
@@ -64,6 +66,7 @@ class Settings:
             model_threads=int(os.environ.get("PHL311_MODEL_THREADS", "1")),
             connection_string=os.environ.get("CONN_STRING"),
             policy_corpus=Path(os.environ.get("PHL311_POLICY_CORPUS", str(cls.policy_corpus))).resolve(),
+            site_password=os.environ.get("PHL311_SITE_PASSWORD", "AI_Apps_2026") or None,
         )
 
 
@@ -121,8 +124,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.service = None
     app.state.policy = None
     app.state.policy_generator = None
+
+    @app.middleware("http")
+    async def require_site_password(request: Request, call_next):
+        # Preflight carries no credential. CORS validates the requested header before a browser can send it.
+        if settings.site_password and request.method != "OPTIONS":
+            provided = request.headers.get("X-App-Password", "")
+            if not secrets.compare_digest(provided, settings.site_password):
+                return JSONResponse(status_code=401, content={"detail": "Password required or incorrect."})
+        return await call_next(request)
+
+    # Add CORS after the password middleware so it also decorates authentication failures.
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
-                       allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+                       allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-App-Password"])
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
@@ -137,6 +151,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(status_code=422, content={"detail": [
             {"loc": [*location, exc.field], "msg": str(exc), "type": "unsupported_category"}
         ]})
+
+    @app.get("/api/v1/access", tags=["Access"])
+    def confirm_access():
+        """Confirms that the request passed the site password middleware."""
+        return {"access": "granted"}
 
     @app.post("/api/v1/predictions", response_model=Prediction, tags=["Predictions"])
     def predict(payload: PredictionRequest, service: PredictionService = Depends(get_service)):
