@@ -30,6 +30,14 @@ export function suggestedQuestions(category) {
   return specific ? [specific, ...general] : general;
 }
 
+export function ticketQuestions(ticket) {
+  if (!ticket?.id) return [];
+  return [
+    `Why does ${ticket.id} have this delay risk estimate and SHAP breakdown?`,
+    `Summarize ${ticket.id}'s metadata, workload risk factors, and SHAP values.`,
+  ];
+}
+
 // Split "text [1] more [2]" into text and citation-number parts for rendering links.
 export function citationParts(answer = '') {
   return answer.split(/(\[\d+\])/).filter(Boolean).map((part) => {

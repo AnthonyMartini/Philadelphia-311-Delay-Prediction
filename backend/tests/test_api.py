@@ -15,7 +15,7 @@ os.environ.setdefault("PHL311_SITE_PASSWORD", "test-site-password")
 from backend.ml import config as C  # noqa: E402
 from backend.main import Settings, create_app  # noqa: E402
 from backend.ml.scoring import read_tickets  # noqa: E402
-from backend.rag.generator import GenerationEvent, GenerationResult  # noqa: E402
+from backend.rag.generator import GenerationEvent, GenerationResult, PolicyGenerator  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -358,3 +358,93 @@ def test_policy_index_failure_does_not_block_scoring(tmp_path, ticket):
     with TestClient(create_app(Settings(policy_corpus=tmp_path / "missing.json"))) as broken:
         assert broken.post("/api/v1/predictions", json=ticket).status_code == 200
         assert broken.post("/api/v1/policy/answer", json={"question": "track status"}).status_code == 503
+
+
+def test_policy_answer_includes_pulled_up_ticket_metadata_risk_and_shap(client):
+    response = client.post("/api/v1/policy/answer", json={
+        "question": "What is this ticket's metadata, delay risk, and SHAP breakdown?",
+        "request_id": "PHL-5643728",
+        "service_name": "Maintenance Complaint",
+        "agency_responsible": "License & Inspections",
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "answered"
+    assert body["citations"][0]["chunk_id"] == "ticket-PHL-5643728"
+    assert body["citations"][0]["source"]["status"] == "active_ticket"
+    assert body["citations"][0]["source"]["url"] == "#ticket/PHL-5643728"
+    excerpt = body["citations"][0]["excerpt"]
+    for expected in ("PHL-5643728", "19132", "2026-02-05", "90.2%", "risk band", "SHAP", "backlog_share", "p / (1 - p)"):
+        assert expected in excerpt
+
+
+def test_policy_generator_receives_ticket_source_in_prompt():
+    class SpyGenerator(PolicyGenerator):
+        def __init__(self):
+            super().__init__(api_key="test-key")
+            self.captured = None
+
+        def generate(self, question, hits, service_name=None, agency_responsible=None, request_id=None):
+            from backend.rag.generator import _build_user_message
+            self.captured = _build_user_message(question, hits, service_name, agency_responsible, request_id)
+            return GenerationResult(answer="Ticket PHL-5643728 is in its risk band driven by backlog share [1].")
+
+    with TestClient(create_app(Settings())) as gen_client:
+        spy = SpyGenerator()
+        gen_client.app.state.policy_generator = spy
+        response = gen_client.post("/api/v1/policy/answer", json={
+            "question": "Why is this ticket flagged and what are its SHAP values?",
+            "request_id": "PHL-5643728",
+        })
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["method"] == "generated"
+        assert "[1]" in body["answer"]
+        assert spy.captured is not None
+        assert "Pulled-up ticket PHL-5643728" in spy.captured
+        assert "SHAP log-odds explanation" in spy.captured
+        assert "backlog_share" in spy.captured
+
+
+def test_policy_answer_handles_unscorable_pulled_up_ticket(client):
+    response = client.post("/api/v1/policy/answer", json={
+        "question": "What is this ticket's metadata and why is there no risk score?",
+        "request_id": "PHL-5751262",
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "answered"
+    assert body["citations"][0]["chunk_id"] == "ticket-PHL-5751262"
+    assert "could not score this ticket" in body["citations"][0]["excerpt"]
+
+
+def test_policy_generation_not_found_does_not_dump_raw_excerpt():
+    from backend.rag.retriever import NOT_FOUND
+
+    class NotFoundGenerator:
+        enabled = True
+
+        def generate(self, *_args):
+            return GenerationResult(answer=NOT_FOUND, finish_reason="STOP", not_found=True)
+
+        def stream(self, *_args):
+            yield GenerationEvent(text=NOT_FOUND)
+            yield GenerationEvent(finish_reason="STOP")
+
+    with TestClient(create_app(Settings())) as nf_client:
+        nf_client.app.state.policy_generator = NotFoundGenerator()
+        payload = {"question": "What is this ticket's favorite color?", "request_id": "PHL-5643728"}
+
+        ordinary = nf_client.post("/api/v1/policy/answer", json=payload).json()
+        assert ordinary["status"] == "not_found"
+        assert ordinary["message"] == NOT_FOUND
+        assert ordinary["answer"] == ""
+        assert ordinary["generation_status"] == "generated"
+        assert ordinary["citations"] == []
+        assert ordinary["closest_sources"]
+
+        streamed = nf_client.post("/api/v1/policy/answer", json=payload, headers={"accept": "text/event-stream"})
+        assert streamed.status_code == 200
+        assert "event: replace" not in streamed.text
+        assert '"status": "not_found"' in streamed.text
+        assert '"generation_status": "generated"' in streamed.text

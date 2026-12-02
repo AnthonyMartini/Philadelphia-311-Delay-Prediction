@@ -11,7 +11,9 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
+from urllib.parse import quote
 
 log = logging.getLogger("phl311.policy")
 
@@ -55,6 +57,33 @@ _OUT_OF_SCOPE = re.compile(
 _UNSUPPORTED = re.compile(
     r"\b(guarantee[ds]?|exact (date|day|time)|which crew|what crew|crew (is )?assigned|assigned crew|"
     r"internal (rule|policy|escalation)|tomorrow|by friday|promise)\b", re.I)
+
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+_TICKET_DIRECT_REF = re.compile(
+    r"\b(?:this|the\s+pulled[- ]?up|current|selected|active)\s+"
+    r"(?:ticket|request|case|record|prediction|estimate|score)\b|\bticket\b",
+    re.I,
+)
+_TICKET_ANALYSIS_TERMS = re.compile(
+    r"\b(?:shap|log[- ]?odds?|risk(?:\s+(?:band|factor|factors|score|level))?|"
+    r"delay\s+(?:probabilit\w*|risk|estimate|score)|probabilit\w*|predict\w*|estimat\w*|"
+    r"threshold|model(?:\s+version)?|base\s+log|output\s+log|contribut\w*|driver\w*|factor\w*|"
+    r"breakdown|explain\w*|meta\s*data|feature\w*|backlog(?:\s+share)?|volume|prior\s+7|7[- ]?day|"
+    r"summar\w*|overview|details?|"
+    r"zip\s*code|zipcode|due(?:\s+date)?|past\s+due|expected\s+date|requested\s+date|"
+    r"submitted|closed\s+date|days\s+to\s+close|day\s+of\s+week|weekday|warning\w*|score\w*)\b",
+    re.I,
+)
+_TICKET_IMPLICIT_WHY = re.compile(
+    r"\b(?:why\b.*\b(?:delay\w*|late|high|elevated|standard|flagged)|"
+    r"(?:its|this)\s+(?:status|category|department|agency|zip|window|sla|due|date|outcome))\b",
+    re.I,
+)
+_POLICY_ORIENTED_HINT = re.compile(
+    r"\b(?:how|resident|check|track|escalat\w*|policy|policies|guidance|rule|rules)\b",
+    re.I,
+)
 
 
 def _stem(token: str) -> str:
@@ -110,6 +139,204 @@ class PolicyResult:
     assessment_hits: list[Hit] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class TicketContribution:
+    """One TreeSHAP log-odds feature contribution for the pulled-up ticket."""
+
+    feature: str
+    label: str
+    value: float
+
+
+@dataclass(frozen=True)
+class TicketContext:
+    """Metadata, model features, risk estimate, and SHAP explanation for a pulled-up ticket."""
+
+    request_id: str | None = None
+    service_name: str | None = None
+    agency_responsible: str | None = None
+    zipcode: str | None = None
+    requested_date: str | None = None
+    expected_date: str | None = None
+    closed_date: str | None = None
+    days_to_close: int | None = None
+    status: str | None = None
+    source_sample: str | None = None
+    service_notice: str | None = None
+    sla_business_days: int | None = None
+    day_of_week: int | None = None
+    prior_7d_service_volume: int | None = None
+    prior_7d_zip_volume: int | None = None
+    backlog_share: float | None = None
+    delay_probability: float | None = None
+    risk_band: str | None = None
+    threshold: float | None = None
+    model_version: str | None = None
+    warnings: tuple[str, ...] = ()
+    base_log_odds: float | None = None
+    output_log_odds: float | None = None
+    contributions: tuple[TicketContribution, ...] = ()
+    prediction_error: str | None = None
+
+    @classmethod
+    def from_record_and_prediction(cls, record, prediction=None, prediction_error: str | None = None):
+        ticket = record.ticket
+        explanation = prediction.explanation if prediction is not None else None
+        closed = record.closed_date.isoformat() if record.closed_date else None
+        days = (record.closed_date - record.requested_date).days if record.closed_date else None
+        return cls(
+            request_id=ticket.request_id,
+            service_name=ticket.service_name,
+            agency_responsible=ticket.agency_responsible,
+            zipcode=ticket.zipcode or "Missing",
+            requested_date=record.requested_date.isoformat(),
+            expected_date=record.expected_date.isoformat() if record.expected_date else None,
+            closed_date=closed,
+            days_to_close=days,
+            status=record.status,
+            source_sample=record.source,
+            service_notice=record.service_notice,
+            sla_business_days=ticket.sla_business_days,
+            day_of_week=ticket.day_of_week,
+            prior_7d_service_volume=ticket.prior_7d_service_volume,
+            prior_7d_zip_volume=ticket.prior_7d_zip_volume,
+            backlog_share=ticket.backlog_share,
+            delay_probability=prediction.delay_probability if prediction is not None else None,
+            risk_band=prediction.risk_band if prediction is not None else None,
+            threshold=prediction.threshold if prediction is not None else None,
+            model_version=prediction.model_version if prediction is not None else None,
+            warnings=tuple(prediction.warnings) if prediction is not None else (),
+            base_log_odds=explanation.base_log_odds if explanation is not None else None,
+            output_log_odds=explanation.output_log_odds if explanation is not None else None,
+            contributions=tuple(
+                TicketContribution(c.feature, c.label, c.value) for c in explanation.contributions
+            ) if explanation is not None else (),
+            prediction_error=prediction_error,
+        )
+
+
+def format_ticket_summary(ctx: TicketContext) -> str:
+    """Render a pulled-up ticket's metadata, risk factors, prediction, and SHAP values as prose sentences."""
+    request_id = ctx.request_id or "Active ticket"
+    sample_label = {
+        "held_out": "held-out evaluation sample",
+        "training_reference": "training reference sample",
+    }.get(ctx.source_sample)
+    sample_clause = f" ({sample_label})" if sample_label else ""
+    status_label = ctx.status or "Unknown status"
+    service_label = ctx.service_name or "Unspecified service"
+    dept_label = ctx.agency_responsible or "Unspecified department"
+    zip_label = "Not recorded" if not ctx.zipcode or ctx.zipcode == "Missing" else ctx.zipcode
+    sentences = [
+        f"Ticket {request_id}{sample_clause} is a {status_label} {service_label} request "
+        f"assigned to {dept_label} in ZIP {zip_label}."
+    ]
+
+    day_label = (
+        f"{ctx.day_of_week} ({_WEEKDAYS[ctx.day_of_week]})"
+        if ctx.day_of_week is not None and 0 <= ctx.day_of_week <= 6
+        else "Not recorded"
+    )
+    sla_label = f"{ctx.sla_business_days} business days" if ctx.sla_business_days is not None else "Not recorded"
+    notice_label = ctx.service_notice or "Not recorded"
+    submitted_label = ctx.requested_date or "Not recorded"
+    due_label = ctx.expected_date or "Not recorded"
+    if ctx.closed_date and ctx.days_to_close is not None:
+        closed_clause = f"closed on {ctx.closed_date} ({ctx.days_to_close} days to close)"
+    elif ctx.closed_date:
+        closed_clause = f"closed on {ctx.closed_date}"
+    else:
+        closed_clause = "has no recorded closure date"
+    sentences.append(
+        f"It was submitted on {submitted_label} on weekday {day_label}, with promised window {notice_label} "
+        f"(SLA {sla_label}), due date {due_label}, and {closed_clause}."
+    )
+
+    svc_vol = ctx.prior_7d_service_volume if ctx.prior_7d_service_volume is not None else "Not recorded"
+    zip_vol = ctx.prior_7d_zip_volume if ctx.prior_7d_zip_volume is not None else "Not recorded"
+    backlog_label = f"{ctx.backlog_share * 100:.1f}% ({ctx.backlog_share:.4f})" if ctx.backlog_share is not None else "Not recorded"
+    sentences.append(
+        f"Intake workload risk factors are {svc_vol} same-service requests in the prior 7 days, "
+        f"{zip_vol} same-ZIP requests in the prior 7 days, and a {backlog_label} recent 30-day same-service backlog share."
+    )
+
+    if ctx.delay_probability is not None:
+        prob_pct = round(ctx.delay_probability * 100)
+        thresh_label = f"{ctx.threshold:.2f}" if ctx.threshold is not None else "Not recorded"
+        model_label = ctx.model_version or "saved XGBoost model"
+        sentences.append(
+            f"The delay model (version {model_label}, threshold {thresh_label}) estimates a {prob_pct}% "
+            f"delay probability ({ctx.delay_probability:.4f}), placing this ticket in the {ctx.risk_band} risk band."
+        )
+    elif ctx.prediction_error:
+        sentences.append(f"The delay model could not score this ticket: {ctx.prediction_error.rstrip('.')}.")
+
+    if ctx.contributions and ctx.base_log_odds is not None and ctx.output_log_odds is not None:
+        base_pct = round(100 / (1 + math.exp(-ctx.base_log_odds)))
+        ordered = sorted(ctx.contributions, key=lambda item: abs(item.value), reverse=True)
+        items = ", ".join(
+            f"{item.label} ({item.feature}): {item.value:+.3f} ({'raises' if item.value >= 0 else 'lowers'})"
+            for item in ordered
+        )
+        sentences.append(
+            f"SHAP log-odds explanation moves from base log-odds {ctx.base_log_odds:+.3f} "
+            f"({base_pct}% baseline probability) to output log-odds {ctx.output_log_odds:+.3f}, "
+            f"with contributions: {items}."
+        )
+        sentences.append(
+            "In this model, log-odds are the natural logarithm of the delay odds p / (1 - p), where 0 log-odds "
+            "corresponds to 50% probability, positive SHAP values raise the estimated delay risk, and negative "
+            "SHAP values lower it."
+        )
+
+    if ctx.warnings:
+        sentences.append(f"Model warnings: {'; '.join(w.rstrip('.') for w in ctx.warnings)}.")
+
+    return " ".join(sentences)
+
+
+def build_ticket_chunk(ctx: TicketContext) -> Chunk:
+    """Create a citable RAG source chunk representing the pulled-up ticket and its model explanation."""
+    request_id = ctx.request_id or "Active ticket"
+    title = f"Pulled-up ticket {request_id}" + (f" — {ctx.service_name}" if ctx.service_name else "")
+    source = Source(
+        id=f"ticket-{request_id}",
+        title=title,
+        publisher="Philadelphia 311 Delay Insight (Active Ticket & Model)",
+        url=f"#ticket/{quote(request_id, safe='')}",
+        retrieved=ctx.requested_date or date.today().isoformat(),
+        audience="staff",
+        scope="Active ticket metadata, intake workload factors, delay risk score, and SHAP breakdown",
+        status="active_ticket",
+    )
+    return Chunk(
+        id=f"ticket-{request_id}",
+        source=source,
+        text=format_ticket_summary(ctx),
+        services=(ctx.service_name,) if ctx.service_name else (),
+        departments=(ctx.agency_responsible,) if ctx.agency_responsible else (),
+    )
+
+
+def _ticket_relevance(question: str, ctx: TicketContext | None) -> tuple[bool, bool]:
+    """Return (matches_ticket, ticket_primary) based on explicit ticket, risk, SHAP, or metadata intent."""
+    if ctx is None:
+        return False, False
+    direct = bool(_TICKET_DIRECT_REF.search(question))
+    if ctx.request_id:
+        rid = ctx.request_id.strip()
+        if rid and re.search(rf"\b{re.escape(rid)}\b", question, re.I):
+            direct = True
+    analysis = bool(_TICKET_ANALYSIS_TERMS.search(question))
+    implicit = bool(_TICKET_IMPLICIT_WHY.search(question))
+    value_match = bool(
+        ctx.zipcode and ctx.zipcode != "Missing" and re.search(rf"\b{re.escape(ctx.zipcode)}\b", question)
+    )
+    matches = direct or analysis or implicit or value_match
+    ticket_primary = analysis or implicit or value_match or (direct and not _POLICY_ORIENTED_HINT.search(question))
+    return matches, ticket_primary
+
+
 class PolicyIndex:
     """Okapi BM25 over title + chunk text, with a small boost for chunks tagged to the ticket's category."""
 
@@ -161,13 +388,24 @@ class PolicyIndex:
         return hits[:k]
 
     def answer(self, question: str, service_name: str | None = None,
-               agency_responsible: str | None = None, k: int = 3) -> PolicyResult:
+               agency_responsible: str | None = None, k: int = 3,
+               ticket_context: TicketContext | None = None) -> PolicyResult:
         if _OUT_OF_SCOPE.search(question):
             result = PolicyResult("out_of_scope", OUT_OF_SCOPE)
         else:
             hits = self.search(question, service_name, agency_responsible, k=max(k, 5))
             relevant = [hit for hit in hits if hit.score >= self.min_score
                         and hit.score >= self.relative_cutoff * hits[0].score][:k]
+            matches_ticket, ticket_primary = _ticket_relevance(question, ticket_context)
+            if matches_ticket and ticket_context is not None:
+                ticket_chunk = build_ticket_chunk(ticket_context)
+                base_score = hits[0].score if hits else self.min_score
+                ticket_score = round(max(self.min_score + 0.5, base_score * (1.1 if ticket_primary else 0.9)), 3)
+                ticket_hit = Hit(ticket_chunk, ticket_score)
+                if ticket_primary or not relevant:
+                    relevant = [ticket_hit] + relevant[: max(0, k - 1)]
+                elif k > 1:
+                    relevant = relevant[: k - 1] + [ticket_hit]
             if _UNSUPPORTED.search(question):
                 result = PolicyResult("unsupported", UNSUPPORTED, citations=relevant)
             elif not relevant:
@@ -176,7 +414,12 @@ class PolicyIndex:
             else:
                 answer = " ".join(_cite_each_sentence(hit.chunk.text, n)
                                    for n, hit in enumerate(relevant[:1], start=1))
-                result = PolicyResult("answered", "Answered from indexed official sources.", answer, relevant)
+                message = (
+                    "Answered from the active ticket record and indexed official sources."
+                    if any(hit.chunk.source.status == "active_ticket" for hit in relevant)
+                    else "Answered from indexed official sources."
+                )
+                result = PolicyResult("answered", message, answer, relevant)
             if result.answer and not citations_valid(result.answer, len(result.citations)):
                 result = PolicyResult("not_found", NOT_FOUND, closest=_unique_sources(hits)[:3])
         log.info("policy_question status=%s sources=%s question=%r", result.status,

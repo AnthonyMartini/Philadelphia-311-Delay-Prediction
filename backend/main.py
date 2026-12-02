@@ -27,7 +27,7 @@ try:
                           PolicyAnswer, PolicyCitation, PolicyQuestion, PolicySource, PolicySourceList,
                           Prediction, PredictionRequest, SimilarTicketResponse, TicketInput)
     from .service import InputError, PredictionService
-    from .rag.retriever import (PolicyIndex, citations_valid, citation_validation_error,
+    from .rag.retriever import (NOT_FOUND, PolicyIndex, TicketContext, citations_valid, citation_validation_error,
                                 cite_answer_from_hits, normalize_citation_markers)
     from .rag.generator import PolicyGenerator, TRUNCATED_FINISH_REASONS
 except ImportError:
@@ -35,7 +35,7 @@ except ImportError:
                          PolicyAnswer, PolicyCitation, PolicyQuestion, PolicySource, PolicySourceList,
                          Prediction, PredictionRequest, SimilarTicketResponse, TicketInput)
     from service import InputError, PredictionService
-    from rag.retriever import (PolicyIndex, citations_valid, citation_validation_error,
+    from rag.retriever import (NOT_FOUND, PolicyIndex, TicketContext, citations_valid, citation_validation_error,
                                cite_answer_from_hits, normalize_citation_markers)
     from rag.generator import PolicyGenerator, TRUNCATED_FINISH_REASONS
 
@@ -91,6 +91,17 @@ def _source(source) -> PolicySource:
     return PolicySource(id=source.id, title=source.title, publisher=source.publisher,
                         url=source.url, retrieved=source.retrieved, audience=source.audience,
                         scope=source.scope, status=source.status)
+
+
+def _mark_generated_not_found(response: PolicyAnswer) -> None:
+    response.status = "not_found"
+    response.message = NOT_FOUND
+    response.answer = ""
+    response.method = "generated"
+    response.generation_status = "generated"
+    if not response.closest_sources and response.citations:
+        response.closest_sources = [c.source for c in response.citations]
+    response.citations = []
 
 
 def _sse(event: str, data: dict) -> str:
@@ -197,8 +208,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="Historical reference tickets are not installed")
         return service.similar(ticket, k)
 
+    def resolve_ticket_context(payload: PolicyQuestion, service: PredictionService | None) -> TicketContext | None:
+        if not payload.request_id or service is None:
+            return None
+        record = service.get_ticket(payload.request_id)
+        if record is None:
+            return None
+        prediction = None
+        prediction_error = None
+        try:
+            prediction = service.predict([record.ticket], include_explanation=True)[0]
+        except InputError as error:
+            prediction_error = str(error)
+        return TicketContext.from_record_and_prediction(record, prediction, prediction_error)
+
     def prepare_policy_answer(payload: PolicyQuestion, request: Request, policy: PolicyIndex):
-        result = policy.answer(payload.question, payload.service_name, payload.agency_responsible, payload.k)
+        ticket_context = resolve_ticket_context(payload, request.app.state.service)
+        service_name = payload.service_name or (ticket_context.service_name if ticket_context else None)
+        agency_responsible = payload.agency_responsible or (ticket_context.agency_responsible if ticket_context else None)
+        result = policy.answer(payload.question, service_name, agency_responsible, payload.k,
+                               ticket_context=ticket_context)
         generation_status = "skipped"
         assessment_status = "skipped"
         generator = request.app.state.policy_generator
@@ -217,7 +246,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             assessment_status=assessment_status,
             corpus_version=policy.version, disclaimer=POLICY_DISCLAIMER,
         )
-        return result, response, generator
+        return result, response, generator, service_name, agency_responsible
 
     def apply_fit_assessment(payload: PolicyQuestion, result, response: PolicyAnswer, generator,
                              policy: PolicyIndex):
@@ -235,12 +264,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Answer from retrieved City excerpts, with safe retrieval-only fallback."""
         if "text/event-stream" in request.headers.get("accept", ""):
             return policy_answer_stream_response(payload, request, policy)
-        result, response, generator = prepare_policy_answer(payload, request, policy)
+        result, response, generator, service_name, agency_responsible = prepare_policy_answer(payload, request, policy)
         if response.generation_status == "streaming":
             response.generation_status = "failed"
             generated = generator.generate(payload.question, result.citations,
-                                           payload.service_name, payload.agency_responsible)
-            if generated.answer:
+                                           service_name, agency_responsible, payload.request_id)
+
+            if getattr(generated, "not_found", False) or generated.answer == NOT_FOUND:
+                _mark_generated_not_found(response)
+                log.info("policy_generation_not_found citations=%s", [hit.chunk.id for hit in result.citations])
+            elif generated.answer:
                 response.answer = generated.answer
                 response.method = "generated"
                 response.generation_status = "generated"
@@ -254,7 +287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     def policy_answer_stream_response(payload: PolicyQuestion, request: Request, policy: PolicyIndex):
-        result, prepared, generator = prepare_policy_answer(payload, request, policy)
+        result, prepared, generator, service_name, agency_responsible = prepare_policy_answer(payload, request, policy)
 
         def events():
             streaming = prepared.generation_status == "streaming"
@@ -271,7 +304,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 finish_reason = None
                 try:
                     for event in generator.stream(payload.question, result.citations,
-                                                  payload.service_name, payload.agency_responsible):
+                                                  service_name, agency_responsible, payload.request_id):
+
                         if event.text:
                             pieces.append(event.text)
                             yield _sse("token", {"text": event.text})
@@ -285,22 +319,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         yield _sse("replace", {"text": result.answer})
                         log.warning("policy_generation_truncated finish_reason=%s", finish_reason)
                     else:
-                        if generated and not citations_valid(generated, len(result.citations)):
-                            repaired = cite_answer_from_hits(generated, result.citations)
-                            if repaired:
-                                generated, citation_repaired = repaired, True
-                        if generated and citations_valid(generated, len(result.citations)):
-                            prepared.answer = generated
-                            prepared.method = "generated"
-                            prepared.generation_status = "generated"
-                            log.info("policy_generation_used citations=%s citation_repaired=%s",
-                                     [hit.chunk.id for hit in result.citations], citation_repaired)
+                        if generated == NOT_FOUND:
+                            _mark_generated_not_found(prepared)
+                            log.info("policy_generation_not_found citations=%s", [hit.chunk.id for hit in result.citations])
                         else:
-                            prepared.answer = result.answer
-                            prepared.generation_status = "failed"
-                            yield _sse("replace", {"text": result.answer})
-                            reason = citation_validation_error(generated, len(result.citations)) if generated else "empty_response"
-                            log.warning("policy_generation_rejected reason=%s finish_reason=%s", reason, finish_reason)
+                            if generated and not citations_valid(generated, len(result.citations)):
+                                repaired = cite_answer_from_hits(generated, result.citations)
+                                if repaired:
+                                    generated, citation_repaired = repaired, True
+                            if generated and citations_valid(generated, len(result.citations)):
+                                prepared.answer = generated
+                                prepared.method = "generated"
+                                prepared.generation_status = "generated"
+                                log.info("policy_generation_used citations=%s citation_repaired=%s",
+                                         [hit.chunk.id for hit in result.citations], citation_repaired)
+                            else:
+                                prepared.answer = result.answer
+                                prepared.generation_status = "failed"
+                                yield _sse("replace", {"text": result.answer})
+                                reason = citation_validation_error(generated, len(result.citations)) if generated else "empty_response"
+                                log.warning("policy_generation_rejected reason=%s finish_reason=%s", reason, finish_reason)
                 except Exception as error:
                     prepared.answer = result.answer
                     prepared.generation_status = "failed"

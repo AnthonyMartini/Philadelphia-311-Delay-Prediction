@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createApiClient } from './api.js';
 import { filterTickets, formatDate, percent, riskClass, ticketFromRecord } from './tickets.js';
-import { citationParts, suggestedQuestions } from './policy.js';
+import { citationParts, suggestedQuestions, ticketQuestions } from './policy.js';
 import { useResource, useTickets } from './useTickets.js';
 import './styles.css';
 
@@ -234,9 +234,16 @@ function Unscorable({ ticket, go }) {
 }
 
 function CitedText({ answer, citations, streaming = false }) {
-  return <p className={`score-progress${streaming ? ' stream-copy' : ''}`}>{citationParts(answer).map((part, index) => part.text ? <span key={index}>{part.text}</span>
-    : <a key={index} className="citeref" href={citations[part.cite - 1]?.source.url} target="_blank" rel="noopener noreferrer"
-      title={citations[part.cite - 1]?.source.title}>[{part.cite}]</a>)}{streaming && <span className="stream-caret" aria-hidden="true" />}</p>;
+  return <p className={`score-progress${streaming ? ' stream-copy' : ''}`}>{citationParts(answer).map((part, index) => {
+    if (part.text) return <span key={index}>{part.text}</span>;
+    const source = citations[part.cite - 1]?.source;
+    const isInternal = source?.url?.startsWith('#');
+    return <a key={index} className="citeref" href={source?.url}
+      {...(isInternal ? {} : { target: '_blank', rel: 'noopener noreferrer' })}
+      title={source?.title}>[{part.cite}]</a>;
+  })}{streaming && <span className="stream-caret" aria-hidden="true" />}</p>;
+
+
 }
 
 function StreamingDraft({ answer, citations, replacing = false }) {
@@ -251,13 +258,17 @@ function StreamingDraft({ answer, citations, replacing = false }) {
 }
 
 function SourceCard({ source, numbers = [] }) {
+  const isTicket = source.status === 'active_ticket' || source.url?.startsWith('#');
   return <div className="sourcecard"><h3>{numbers.map((n) => `[${n}]`).join(' ')}{numbers.length ? ' ' : ''}{source.title}</h3>
-    <p className="muted">{source.publisher} · {source.audience === 'staff' ? 'Staff workflow' : source.audience === 'both' ? 'Staff and resident guidance' : 'Public guidance'} · {source.status === 'scope_limited' ? source.scope : source.status === 'archived' ? 'Archived source' : 'Citywide'} · retrieved {formatDate(source.retrieved)}</p>
-    <a href={source.url} target="_blank" rel="noopener noreferrer">Open original guidance ↗</a></div>;
+
+    <p className="muted">{isTicket
+      ? `${source.publisher} · ${source.scope} · submitted ${formatDate(source.retrieved)}`
+      : `${source.publisher} · ${source.audience === 'staff' ? 'Staff workflow' : source.audience === 'both' ? 'Staff and resident guidance' : 'Public guidance'} · ${source.status === 'scope_limited' ? source.scope : source.status === 'archived' ? 'Archived source' : 'Citywide'} · retrieved ${formatDate(source.retrieved)}`}</p>
+    <a href={source.url} {...(isTicket ? {} : { target: '_blank', rel: 'noopener noreferrer' })}>{isTicket ? 'View ticket details & SHAP ↗' : 'Open original guidance ↗'}</a></div>;
 }
 
 function PolicyPage({ api, ticket, go }) {
-  const suggestions = suggestedQuestions(ticket.category);
+  const suggestions = [...ticketQuestions(ticket), ...suggestedQuestions(ticket.category)];
   const [question, setQuestion] = useState('');
   const [state, setState] = useState({ loading: false, error: null, result: null, asked: '', streamText: '', replacing: false });
   const controller = useRef(null);
@@ -296,17 +307,25 @@ function PolicyPage({ api, ticket, go }) {
   else if (result?.status === 'answered') answer = <div className="policy-answer-final">
     {result.generation_status === 'truncated' && <Notice type="warning">Gemini stopped before it could finish a cited answer. Showing the verified retrieved guidance instead.</Notice>}
     <CitedText answer={result.answer} citations={cited} />
-    {cited.length > 1 && <><p className="muted small">Related excerpts</p>{cited.slice(1).map((citation) =>
-      <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref" href={citation.source.url}
-        target="_blank" rel="noopener noreferrer">[{citation.number}]</a></p>)}</>}
+    {cited.length > 1 && <><p className="muted small">Related excerpts</p>{cited.slice(1).map((citation) => {
+      const isInternal = citation.source.url?.startsWith('#');
+      return <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref" href={citation.source.url}
+        {...(isInternal ? {} : { target: '_blank', rel: 'noopener noreferrer' })}>[{citation.number}]</a></p>;
+    })}</>}
+
+
     <p className="muted small">This does not guarantee a completion date or identify a crew.</p></div>;
   else if (result) answer = <>
     <h3 className="score-progress">{result.status === 'not_found' ? 'No verified instruction available.' : 'No verified answer for this question.'}</h3>
     <p>{result.message}</p>
     {result.fit_assessment && <div className="fit-assessment"><span className="fit-assessment-label">AI fit assessment</span>
       <p>{result.fit_assessment}</p><p className="muted small">This explains the index mismatch; it is not official policy guidance.</p></div>}
-    {cited.map((citation) => <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref"
-      href={citation.source.url} target="_blank" rel="noopener noreferrer">[{citation.number}]</a></p>)}
+    {cited.map((citation) => {
+      const isInternal = citation.source.url?.startsWith('#');
+      return <p key={citation.chunk_id} className="excerpt">{citation.excerpt} <a className="citeref"
+        href={citation.source.url} {...(isInternal ? {} : { target: '_blank', rel: 'noopener noreferrer' })}>[{citation.number}]</a></p>;
+    })}
+
     {result.closest_sources.length > 0 && <p className="muted small">Closest sources: {result.closest_sources.map((source) => source.title).join(' · ')}</p>}
     <Button onClick={() => go('decision')}>Continue to human review</Button></>;
 
@@ -320,15 +339,16 @@ function PolicyPage({ api, ticket, go }) {
   if (!cited.length) for (const source of result?.closest_sources ?? []) sourceCards.set(source.id, { source, numbers: [] });
   const showAnswer = Boolean(state.error || state.streamText || (!state.loading && result));
   return <div className="grid policygrid"><section className="card"><h2>Policy guidance</h2>
-    <p className="muted small">RAG retrieves relevant City guidance and streams a cited Gemini answer grounded in those passages when available.</p>
+    <p className="muted small">RAG retrieves relevant City guidance and the pulled-up ticket&apos;s metadata, risk score, and SHAP breakdown to draft a cited Gemini answer.</p>
     <label htmlFor="question">Operational question</label>
-    <textarea id="question" value={question} placeholder="Ask about City services or policy…" maxLength={500} onChange={(e) => setQuestion(e.target.value)}
+    <textarea id="question" value={question} placeholder="Ask about City policy or this ticket's metadata, risk factors, and SHAP values…" maxLength={500} onChange={(e) => setQuestion(e.target.value)}
       onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ask(); }} />
     <div className="chips">{suggestions.map((text) => <button key={text} type="button" className="chip" onClick={() => ask(text)}>{text}</button>)}</div>
     <Button primary disabled={question.trim().length < 3 || state.loading} onClick={() => ask()}>{state.loading ? 'Retrieving and drafting…' : 'Ask RAG for cited guidance'}</Button>
     {showAnswer && <div className="answer score-progress" aria-live="polite">{answer}</div>}
-  </section><aside className="card"><h2>Official public guidance</h2>
-    <p className="muted small">{result?.disclaimer ?? 'Sources appear here after a search. The prediction model runs separately.'}</p>
+  </section><aside className="card"><h2>Sources &amp; official guidance</h2>
+    <p className="muted small">{result?.disclaimer ?? 'Sources—including official City pages and this ticket when referenced—appear here after a search.'}</p>
+
     {[...sourceCards.values()].map(({ source, numbers }) => <SourceCard key={source.id} source={source} numbers={numbers} />)}
     {result && <p className="muted small">Index version {result.corpus_version} · {result.generation_status === 'generated' ? 'Gemini answer grounded in retrieved excerpts' : result.generation_status === 'streaming' ? 'Gemini is drafting from retrieved passages…' : result.generation_status === 'skipped' ? 'Gemini not called: retrieval found no suitable passage' : result.generation_status === 'truncated' ? 'Gemini stopped early: showing retrieved excerpt' : result.generation_status === 'failed' ? 'Gemini failed: showing retrieved excerpt' : 'Gemini disabled: showing retrieved excerpt'}</p>}</aside></div>;
 }
@@ -385,7 +405,7 @@ function App({ password, onLock }) {
   const record = useResource(route.id, api.getRecord, data.revision, needsTicket && !listTicket && !data.loading);
   const baseTicket = listTicket ?? (record.value ? ticketFromRecord(record.value) : null);
   const detail = useResource(baseTicket?.id, api.getPrediction, data.revision,
-    Boolean(baseTicket) && ['ticket', 'closed-record', 'decision', 'missing'].includes(route.page) && baseTicket.scoreStatus !== 'invalid');
+    Boolean(baseTicket) && ['ticket', 'closed-record', 'policy', 'decision', 'missing'].includes(route.page) && baseTicket.scoreStatus !== 'invalid');
   const selected = baseTicket ? { ...baseTicket,
     prediction: detail.value ?? baseTicket.prediction,
     scoreStatus: detail.value ? 'ready' : detail.error?.status === 422 ? 'invalid' : detail.error && !baseTicket.prediction ? 'unavailable' : baseTicket.scoreStatus,

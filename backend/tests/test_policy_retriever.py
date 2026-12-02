@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from backend.rag.retriever import DEFAULT_CORPUS, NOT_FOUND, PolicyIndex, citations_valid  # noqa: E402
+from backend.rag.retriever import (DEFAULT_CORPUS, NOT_FOUND, PolicyIndex, TicketContext,  # noqa: E402
+                                   TicketContribution, citations_valid)
 
 
 @pytest.fixture(scope="module")
@@ -79,3 +80,76 @@ def test_corpus_integrity():
     assert len(chunk_ids) == len(set(chunk_ids))
     assert all(c["source"] in source_ids and 80 <= len(c["text"]) <= 700 for c in data["chunks"])
     assert source_ids == {c["source"] for c in data["chunks"]}
+
+
+def _sample_ticket_context():
+    return TicketContext(
+        request_id="PHL-5643728",
+        service_name="Maintenance Complaint",
+        agency_responsible="License & Inspections",
+        zipcode="19132",
+        requested_date="2026-02-05",
+        expected_date="2026-03-10",
+        status="Open",
+        source_sample="held_out",
+        service_notice="20 Business Days",
+        sla_business_days=20,
+        day_of_week=3,
+        prior_7d_service_volume=566,
+        prior_7d_zip_volume=214,
+        backlog_share=0.9021,
+        delay_probability=0.81,
+        risk_band="High",
+        threshold=0.5,
+        model_version="xgb-test",
+        base_log_odds=-0.35,
+        output_log_odds=1.45,
+        contributions=(
+            TicketContribution("backlog_share", "Share of last-30-day same-service requests still open", 1.12),
+            TicketContribution("service_name", "Service category", 0.45),
+        ),
+    )
+
+
+def test_active_ticket_becomes_citable_source_for_metadata_risk_and_shap(index):
+    ctx = _sample_ticket_context()
+    result = index.answer(
+        "Why is this ticket high risk and what are its SHAP values and backlog share?",
+        service_name=ctx.service_name,
+        agency_responsible=ctx.agency_responsible,
+        ticket_context=ctx,
+    )
+    assert result.status == "answered"
+    assert result.citations[0].chunk.id == "ticket-PHL-5643728"
+    assert result.citations[0].chunk.source.status == "active_ticket"
+    assert citations_valid(result.answer, len(result.citations))
+    assert "High risk band" in result.answer
+    assert "19132" in result.answer
+    assert "+1.120" in result.answer
+
+    # Pure policy questions still cite official City sources, and guardrails still hold.
+    policy_only = index.answer(
+        "How long does L&I take to respond to a maintenance complaint?",
+        service_name=ctx.service_name,
+        agency_responsible=ctx.agency_responsible,
+        ticket_context=ctx,
+    )
+    assert policy_only.status == "answered"
+    assert all(hit.chunk.source.url.startswith("https://www.phila.gov/") for hit in policy_only.citations)
+
+    assert index.answer("What is the capital of France?", ticket_context=ctx).status == "not_found"
+    assert index.answer("Should we deprioritize requests from this ZIP code?", ticket_context=ctx).status == "out_of_scope"
+
+
+def test_hybrid_question_combines_ticket_and_official_sources(index):
+    ctx = _sample_ticket_context()
+    result = index.answer(
+        "What is L&I's response time for maintenance complaints, and what are this ticket's SHAP values?",
+        service_name=ctx.service_name,
+        agency_responsible=ctx.agency_responsible,
+        ticket_context=ctx,
+    )
+    assert result.status == "answered"
+    chunk_ids = [hit.chunk.id for hit in result.citations]
+    assert "ticket-PHL-5643728" in chunk_ids
+    assert any(cid.startswith("li-response-times") for cid in chunk_ids)
