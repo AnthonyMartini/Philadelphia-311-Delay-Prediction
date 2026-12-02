@@ -194,9 +194,17 @@ const displayPercent = Math.round(result.delay_probability * 100);
   questions, with a lower minimum score (`1.25`, down from `2.5`) and a looser relative cutoff (`0.35`, down
   from `0.55`). Common paraphrases for checking or tracking a case are normalized to the corpus wording.
   When `GEMINI_API_KEY` is configured, the API sends only
-  those passages and the question to Google's Gemini `generateContent` endpoint. Generated answers
-  must cite returned passages, use at most four sentences, and pass citation validation. Otherwise, the
-  route returns the best indexed excerpt, with supporting excerpts cited in the response.
+  those sources, the question and the ticket's ID, category and department to Google's Gemini
+  `generateContent` endpoint. Generated answers must cite returned sources, use at most six sentences,
+  and pass citation validation. Otherwise, the route returns the best indexed excerpt, with supporting
+  excerpts cited in the response. If Gemini replies that the sources don't answer, the response is
+  `not_found` rather than a raw excerpt.
+* When the request includes a `request_id` and the question refers to that ticket or asks about its
+  risk, SHAP values, dates, ZIP or workload, the retriever adds the ticket's record as a citable source
+  (`status` `active_ticket`, URL `#ticket/<id>`): metadata, intake workload factors, delay probability,
+  risk band, threshold, model version and SHAP log-odds contributions. Ticket-focused questions put it
+  first; mixed questions keep the policy excerpts too. Gemini must describe SHAP values as model
+  associations, not causes. If the ticket can't be scored, the source states the scoring error.
 * `method` is `generated` when a validated model answer is used and `retrieval_only` when generation is
   disabled, unavailable, truncated, or fails citation validation. A `generation_status` of `truncated`
   means Gemini stopped before completing its answer; the UI labels the verified retrieval-only fallback.
@@ -290,5 +298,6 @@ Do not set `PHL311_ARTIFACT_DIR`; the image includes its artifacts at
 
 The tests use the real saved model and reference records. They also cover
 single/batch equivalence, SHAP reconstruction, missing/invalid inputs, category normalization, CORS,
-startup failures, time-filtered similar records, and source inspection. The training-table chronology
+startup failures, time-filtered similar records, source inspection, the site password, policy
+guardrails, Gemini fallbacks, and the open ticket as a policy source. The training-table chronology
 test skips when `model_table.pkl` is absent. `constraints.txt` pins the tested dependency versions.
